@@ -346,6 +346,8 @@ _PROVENANCE_PASSTHROUGH_KEYS = (
     "effectiveness_score",
     "calibration_delta",
     "agent_type",
+    "agent_role",
+    "persona_instance_id",
     "specializations",
 )
 

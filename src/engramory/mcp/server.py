@@ -202,6 +202,27 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional additional specialist tags",
                 },
+                "judge_verdict_sha256": {
+                    "type": "string",
+                    "description": (
+                        "64-hex SHA-256 Judge/Steward verdict digest "
+                        "(required for cross-agent promotion SoD)"
+                    ),
+                },
+                "approver_type": {
+                    "type": "string",
+                    "enum": ["llm_judge", "human", "steward"],
+                    "description": (
+                        "Independent approver type for Judge-gated cross-agent promotion"
+                    ),
+                },
+                "judge_attestation": {
+                    "type": "object",
+                    "description": (
+                        "Optional canonical Judge verdict envelope verified against "
+                        "judge_verdict_sha256"
+                    ),
+                },
             },
             "required": ["memory_id", "target_scope", "evidence_ref"],
         },
@@ -984,6 +1005,9 @@ class McpServer:
                 project_id=project_id,
                 scopes=base.scopes,
                 domain_id=base.domain_id,
+                agent_role=base.agent_role,
+                roles=base.roles,
+                persona_instance_id=base.persona_instance_id,
             )
         return base
 
@@ -1056,6 +1080,23 @@ class McpServer:
                 specs_list = (
                     [str(s) for s in raw_specs if str(s)] if isinstance(raw_specs, list) else None
                 )
+                promote_kwargs: dict[str, Any] = {}
+                raw_verdict_sha = arguments.get("judge_verdict_sha256")
+                if raw_verdict_sha is None:
+                    raw_verdict_sha = arguments.get("verdict_sha256")
+                if raw_verdict_sha is not None:
+                    if not isinstance(raw_verdict_sha, str):
+                        raise ValidationError("judge_verdict_sha256 must be a string")
+                    promote_kwargs["judge_verdict_sha256"] = raw_verdict_sha
+                if arguments.get("approver_type") is not None:
+                    if not isinstance(arguments["approver_type"], str):
+                        raise ValidationError("approver_type must be a string")
+                    promote_kwargs["approver_type"] = arguments["approver_type"]
+                if arguments.get("judge_attestation") is not None:
+                    att = arguments["judge_attestation"]
+                    if not isinstance(att, Mapping):
+                        raise ValidationError("judge_attestation must be an object")
+                    promote_kwargs["judge_attestation"] = att
                 promoted = await self._surface.memory_promote(
                     call_ctx,
                     memory_id=str(arguments["memory_id"]),
@@ -1064,6 +1105,7 @@ class McpServer:
                     target_domain_id=arguments.get("target_domain_id"),
                     target_project_id=arguments.get("target_project_id"),
                     specializations=specs_list,
+                    **promote_kwargs,
                 )
                 return {"content": [{"type": "text", "text": json.dumps(promoted, indent=2)}]}
 
@@ -1705,6 +1747,9 @@ class McpServer:
                     project_id=project_hdr or req_ctx.project_id,
                     scopes=req_ctx.scopes,
                     domain_id=domain_hdr or req_ctx.domain_id,
+                    agent_role=req_ctx.agent_role,
+                    roles=req_ctx.roles,
+                    persona_instance_id=req_ctx.persona_instance_id,
                 )
             return req_ctx
 
