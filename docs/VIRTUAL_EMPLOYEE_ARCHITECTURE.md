@@ -12,7 +12,7 @@ watched_paths:
   - "src/engramory/workers/distillation.py"
   - "src/engramory/mcp/server.py"
   - "src/engramory/cli.py"
-last_verified: "2026-11-22"
+last_verified: "2026-12-03"
 ---
 
 # Engramory Virtual Employee Hierarchy, Multi-Model Brain Variants & Portable Brain Passports
@@ -74,6 +74,7 @@ flowchart TD
 When a Virtual Employee validates a high-value `scope='agent'` skill, `AccessSurface.memory_promote` (`engramory memory promote`) elevates the memory to `scope='project'`, `scope='domain'`, or `scope='space'`:
 
 - Enforces `evidence_ref` (`ADR-06`), source visibility (`_SCOPE_CLAUSES`), and ladder monotonicity.
+- Enforces Persona confinement (`ActorContext.agent_role` / `roles` / `persona_instance_id`): isolated Persona copies are confined to `scope='agent'` writes and denied direct `memory_promote`, while cross-agent promotion requires an independent Judge/Steward (`approver_type`, `judge_verdict_sha256`, optional `judge_attestation`) with distinct `judge_model != generator_model` family SoD.
 - Deduplicates across retries and sibling instances via `Repository.find_existing_promoted_memory` without `MAX_K` truncation.
 
 ---

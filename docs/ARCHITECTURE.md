@@ -12,7 +12,7 @@ watched_paths:
   - "src/engramory/ports/vector.py"
   - "src/engramory/access/surface.py"
   - "db/migrations/0001_init_memory.sql"
-last_verified: "2026-11-22"
+last_verified: "2026-12-03"
 ---
 
 # Engramory — Target Architecture
@@ -302,7 +302,7 @@ Engramory models every deployed agent instance as a **Virtual Employee** (see [V
 - **3-Level Specialist Taxonomy:** Separates `agent_type` (archetype such as `agent-support`, `agent-pm`, `agent-dev`), `agent_id` (named instance such as `agent-support-01..10`), and `specializations` + `domain_id` (`department_focus` such as `billing` with `["stripe", "chargebacks"]`).
 - **Experience-Ranked Roster Discovery (`agent_roster_list`):** Supervisors and Layer-1 Stewards filter `agent_profiles` by `domain_id`, `agent_type`, and `specialization` and rank instances by live `mean_confidence DESC, active_skill_count DESC`.
 - **Parallel Multi-Model Distillation & A/B Comparison (`brain_variant`, `agent_brain_compare`):** `reflect()` projects the same L1 episodes into 2+ parallel L2 `brain_variant` copies (for example, `claude-sonnet-4-6` vs. `gemini-2.5-pro`) with full `brain_metadata`, evaluated side-by-side via `agent_brain_compare`.
-- **Selective Skill Promotion (`memory_promote`):** Elevates validated `scope='agent'` skills to `scope='domain'` (`domain_id`), `scope='project'` (`project_id`), or `scope='space'` under `evidence_ref` governance (`ADR-06`) with cross-instance deduplication.
+- **Selective Skill Promotion & Judge-Gated SoD (`memory_promote`):** Elevates validated `scope='agent'` skills to `scope='domain'` (`domain_id`), `scope='project'` (`project_id`), or `scope='space'` under `evidence_ref` governance (`ADR-06`) with cross-instance deduplication, Persona confinement (`ActorContext.is_persona` confined to `scope='agent'` writes), and Judge/Steward cross-agent promotion SoD (`judge_verdict_sha256`, `approver_type`, `judge_attestation`).
 - **Portable Brain Passports & Tenant Offboarding (`agent_brain_export`, `agent_brain_import`, `agent_space_offboard`):** Exports sanitized L3 profiles and L2 `scope='agent'` skills (`sanitize_portable_value`), seals the payload with `passport_sha256`, enforces `agent_type` compatibility and `1536`-dim vector re-embedding on import, and transactionally retires private memories and private episodes on the source tenant.
 
 ---
