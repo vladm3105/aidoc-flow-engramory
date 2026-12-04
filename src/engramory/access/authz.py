@@ -10,6 +10,25 @@ from dataclasses import dataclass
 
 from engramory.core.models import SCOPES
 
+PERSONA_ROLES = frozenset({"persona", "virtual-persona", "persona-copy"})
+EXPLICIT_JUDGE_STEWARD_ROLES = frozenset(
+    {
+        "judge",
+        "llm_judge",
+        "llm-judge",
+        "steward",
+        "platform-steward",
+        "domain-steward",
+        "domain-judge",
+        "platform-judge",
+    }
+)
+JUDGE_STEWARD_ROLES = EXPLICIT_JUDGE_STEWARD_ROLES | frozenset(
+    {"platform-admin", "domain-admin", "superuser"}
+)
+VALID_APPROVER_TYPES = frozenset({"llm_judge", "human", "steward"})
+_AGENT_WRITE_CONFINED_ACTIONS = frozenset({"memory_add", "memory_ingest_event"})
+
 # The closed set of authorizable actions (SPEC-01 exports). Anything else
 # denies with 'unknown_action' — new tools must be added here deliberately.
 KNOWN_ACTIONS = frozenset(
@@ -63,6 +82,29 @@ class ActorContext:
     tenant_id: str
     scopes: frozenset[str]  # granted visibility levels per ADR-07
     domain_id: str | None = None  # optional department/domain focus for virtual employees
+    agent_role: str | None = None  # functional role (persona, judge, steward, coder, etc.)
+    roles: frozenset[str] = frozenset()  # verified OIDC/config role grants
+    persona_instance_id: str | None = None  # non-None when bound to an isolated Persona copy
+
+    @property
+    def is_persona(self) -> bool:
+        """True when caller is an isolated Virtual Persona copy (agent-scoped writes only)."""
+        norm_role = (self.agent_role or "").strip().lower()
+        norm_roles = {r.strip().lower() for r in self.roles if r and r.strip()}
+        return bool(
+            (self.persona_instance_id and self.persona_instance_id.strip())
+            or norm_role in PERSONA_ROLES
+            or (norm_roles & PERSONA_ROLES)
+        )
+
+    @property
+    def is_judge_or_steward(self) -> bool:
+        """True when caller holds an independent Judge or Steward role (never a Persona copy)."""
+        if self.is_persona:
+            return False
+        norm_role = (self.agent_role or "").strip().lower()
+        norm_roles = {r.strip().lower() for r in self.roles if r and r.strip()}
+        return bool(norm_role in JUDGE_STEWARD_ROLES or (norm_roles & JUDGE_STEWARD_ROLES))
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,4 +131,9 @@ def authorize(ctx: ActorContext, action: str, target: TargetScope) -> AuthzDecis
         return AuthzDecision(allowed=False, reason="unknown_scope")
     if target.scope not in ctx.scopes:
         return AuthzDecision(allowed=False, reason="scope_not_granted")
+    if ctx.is_persona:
+        if action in _AGENT_WRITE_CONFINED_ACTIONS and target.scope != "agent":
+            return AuthzDecision(allowed=False, reason="persona_agent_scope_only")
+        if action == "memory_promote":
+            return AuthzDecision(allowed=False, reason="persona_cannot_promote")
     return AuthzDecision(allowed=True, reason="scope_granted")

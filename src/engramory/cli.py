@@ -91,12 +91,20 @@ def _parse_config_text(raw_text: str, path: Path) -> CliConfig:
         if not isinstance(scopes, list):  # a TOML string is iterable char-wise
             raise ConfigError(f"config {path}: actor.scopes must be a list")
         raw_domain = actor.get("domain_id")
+        raw_role = actor.get("agent_role")
+        raw_roles = actor.get("roles", [])
+        if not isinstance(raw_roles, list):
+            raise ConfigError(f"config {path}: actor.roles must be a list")
+        raw_persona = actor.get("persona_instance_id")
         ctx = ActorContext(
             agent_id=actor["agent_id"],
             project_id=actor["project_id"],
             tenant_id=actor["tenant_id"],
             scopes=frozenset(scopes),
             domain_id=str(raw_domain).strip() if raw_domain else None,
+            agent_role=str(raw_role).strip() if raw_role else None,
+            roles=frozenset(str(r).strip().lower() for r in raw_roles if str(r).strip()),
+            persona_instance_id=str(raw_persona).strip() if raw_persona else None,
         )
         dsn = raw["store"]["dsn"]
     except (KeyError, TypeError) as exc:
@@ -124,12 +132,23 @@ def _load_config(explicit: str | None = None) -> CliConfig:
             domain_id = os.getenv("ENGRAMORY_DOMAIN_ID") or None
             scopes_raw = os.getenv("ENGRAMORY_SCOPES")
             scopes = scopes_raw.split(",") if scopes_raw else list(DEFAULT_SCOPES)
+            agent_role = os.getenv("ENGRAMORY_AGENT_ROLE") or None
+            roles_raw = os.getenv("ENGRAMORY_ROLES")
+            roles = (
+                frozenset(r.strip().lower() for r in roles_raw.split(",") if r.strip())
+                if roles_raw
+                else frozenset()
+            )
+            persona_instance_id = os.getenv("ENGRAMORY_PERSONA_INSTANCE_ID") or None
             ctx = ActorContext(
                 agent_id=agent_id,
                 project_id=project_id,
                 tenant_id=tenant_id,
                 scopes=frozenset(scopes),
                 domain_id=domain_id,
+                agent_role=agent_role,
+                roles=roles,
+                persona_instance_id=persona_instance_id,
             )
             return CliConfig(ctx=ctx, dsn=dsn, path=Path(".env"))
         raise
@@ -367,6 +386,13 @@ def _cmd_memory_forget(args: argparse.Namespace) -> int:
 
 def _cmd_memory_promote(args: argparse.Namespace) -> int:
     async def op(surface: AccessSurface, ctx: ActorContext) -> dict[str, Any]:
+        extra: dict[str, Any] = {}
+        verdict_sha = getattr(args, "judge_verdict_sha256", None)
+        if verdict_sha is not None:
+            extra["judge_verdict_sha256"] = verdict_sha
+        approver_type = getattr(args, "approver_type", None)
+        if approver_type is not None:
+            extra["approver_type"] = approver_type
         return await surface.memory_promote(
             ctx,
             memory_id=args.memory_id,
@@ -375,6 +401,7 @@ def _cmd_memory_promote(args: argparse.Namespace) -> int:
             target_domain_id=getattr(args, "domain_id", None),
             target_project_id=getattr(args, "project_id", None),
             specializations=list(getattr(args, "specialization", None) or []) or None,
+            **extra,
         )
 
     return _run_with_surface(
@@ -1336,6 +1363,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_promote.add_argument("--domain-id", default=None)
     p_promote.add_argument("--project-id", default=None)
     p_promote.add_argument("--specialization", action="append", default=[])
+    p_promote.add_argument("--judge-verdict-sha256", default=None)
+    p_promote.add_argument(
+        "--approver-type", default=None, choices=["llm_judge", "human", "steward"]
+    )
     p_promote.set_defaults(func=_cmd_memory_promote)
 
     p_distill = mem_sub.add_parser(
