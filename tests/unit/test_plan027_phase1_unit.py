@@ -155,12 +155,12 @@ async def test_litellm_chat_maps_default_aliases(monkeypatch: pytest.MonkeyPatch
     )
     seen_models: list[str] = []
 
-    def _fake_sync(path: str, payload: dict[str, object]) -> dict[str, object]:
+    async def _fake_post(path: str, payload: dict[str, object]) -> dict[str, object]:
         del path
         seen_models.append(str(payload["model"]))
         return {"choices": [{"message": {"content": "ok"}}]}
 
-    monkeypatch.setattr(adapter, "_sync_request", _fake_sync)
+    monkeypatch.setattr(adapter, "_post_json", _fake_post)
     assert await adapter.chat(messages=[{"role": "user", "content": "hi"}], model="chat") == "ok"
     assert await adapter.chat(messages=[{"role": "user", "content": "hi"}], model="default") == "ok"
     assert await adapter.chat(messages=[{"role": "user", "content": "hi"}], model="") == "ok"

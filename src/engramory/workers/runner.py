@@ -22,7 +22,7 @@ from engramory.core.experience import EXPERIENCE_EVENT_KINDS, ExperienceEvent
 from engramory.core.models import ValidationError
 from engramory.core.poisoning_guard import MemoryPoisoningError
 from engramory.core.repository import Repository
-from engramory.ports import EventsPort, LLMPort, StoragePort, VectorPort
+from engramory.ports import CachePort, EventsPort, LLMPort, StoragePort, VectorPort
 from engramory.workers.distillation import consolidate, reflect
 
 logger = logging.getLogger("engramory.worker")
@@ -105,6 +105,7 @@ async def run_worker_loop(
     vector: VectorPort | None = None,
     events: EventsPort | None = None,
     storage: StoragePort | None = None,
+    cache: CachePort | None = None,
     events_topic: str = DEFAULT_EVENTS_TOPIC,
     interval_sec: float | None = None,
     tenant_id: str | None = None,
@@ -226,9 +227,12 @@ async def run_worker_loop(
                             agent_id=aid,
                             llm=llm,
                             vector=vector,
+                            cache=cache,
                         )
                         total_created += created
-                        await consolidate(repo, tenant_id=tid, agent_id=aid, scope="agent")
+                        await consolidate(
+                            repo, tenant_id=tid, agent_id=aid, scope="agent", cache=cache
+                        )
                         consolidated_tenants.add(tid)
                     except Exception as agent_exc:  # noqa: BLE001  # reason: single-agent failure must not starve remaining tenants
                         logger.warning(
@@ -247,7 +251,7 @@ async def run_worker_loop(
 
                 if tenant_id is not None and tenant_id not in consolidated_tenants:
                     try:
-                        await consolidate(repo, tenant_id=tenant_id)
+                        await consolidate(repo, tenant_id=tenant_id, cache=cache)
                     except Exception as cons_exc:  # noqa: BLE001  # reason: keep worker loop resilient across passes
                         logger.debug("Periodic consolidation skipped: %s", cons_exc)
 
@@ -292,7 +296,7 @@ async def run_worker_loop(
                     if pass_ok:
                         _touch_heartbeat(heartbeat_path)
     finally:
-        for adapter in (events, storage, vector, repo):
+        for adapter in (cache, llm, events, storage, vector, repo):
             if adapter is not None and hasattr(adapter, "close"):
                 try:
                     res = adapter.close()
@@ -311,6 +315,7 @@ def start_daemon(
     vector: VectorPort | None = None,
     events: EventsPort | None = None,
     storage: StoragePort | None = None,
+    cache: CachePort | None = None,
     interval_sec: float | None = None,
     tenant_id: str | None = None,
 ) -> int:
@@ -328,6 +333,7 @@ def start_daemon(
                 vector=vector,
                 events=events,
                 storage=storage,
+                cache=cache,
                 interval_sec=interval_sec,
                 tenant_id=tenant_id,
             )

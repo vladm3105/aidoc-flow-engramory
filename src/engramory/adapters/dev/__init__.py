@@ -6,10 +6,12 @@ Implemented adapters:
 - ``LiteLLMAdapter`` (``LLMPort`` over LiteLLM proxy: chat, embed, describe_image, transcribe_audio)
 - ``Neo4jGraphAdapter`` (``GraphPort`` over Neo4j Bolt driver)
 - ``NatsEventsAdapter`` (``EventsPort`` over NATS JetStream)
+- ``ValkeyCacheAdapter`` (``CachePort`` over Valkey / Redis asyncio)
 """
 
 from __future__ import annotations
 
+from engramory.adapters.dev.cache_valkey import ValkeyCacheAdapter
 from engramory.adapters.dev.events_nats import NatsEventsAdapter
 from engramory.adapters.dev.graph_neo4j import Neo4jGraphAdapter
 from engramory.adapters.dev.llm_litellm import LiteLLMAdapter
@@ -24,4 +26,5 @@ __all__ = [
     "Neo4jGraphAdapter",
     "PgBlobStorageAdapter",
     "PgVectorAdapter",
+    "ValkeyCacheAdapter",
 ]

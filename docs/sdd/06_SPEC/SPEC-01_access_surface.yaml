@@ -15,7 +15,7 @@ title: "Access Surface & Authorization"
 
 document_control:
   status: Approved
-  version: "1.6"
+  version: "1.7"
   date_created: "2026-06-22T00:00:00"
   last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
@@ -49,19 +49,24 @@ interfaces:
   exports:
     - name: "memory_search"
       type: "async function"
-      signature: "async def memory_search(ctx, query, *, scope='agent', tenant_id=None, domain_id=None, brain_variant=None, specialization=None, memory_types=None, k=8, token_budget=2000, expand_graph=False, include_knowledge=False) -> list[MemoryHit]"
-      description: "Scoped retrieval of L0 knowledge and L2 distilled memory filtered optionally by memory_types within @threshold:PRD.01.perf.context_token_budget . Quarantined/superseded rows stay unreachable (EARS.01.03.b800)."
+      signature: "async def memory_search(ctx, query, *, scope='agent', tenant_id=None, domain_id=None, brain_variant=None, specialization=None, memory_types=None, k=8, token_budget=2000, expand_graph=False, include_knowledge=False, include_recent_l1=True) -> list[MemoryHit]"
+      description: "Scoped retrieval of L0 knowledge, L2 distilled memory, and unreflected L1 working-memory episodes (with PG cold fallback, suppressed when memory_types excludes episodic) within @threshold:PRD.01.perf.context_token_budget . Quarantined/superseded rows stay unreachable (EARS.01.03.b800)."
+      errors: ["AuthzError", "ValidationError", "StoreUnavailable"]
+    - name: "memory_recent_episodes"
+      type: "async function"
+      signature: "async def memory_recent_episodes(ctx, *, scope='agent', session_id=None, domain_id=None, brain_variant=None, specialization=None, limit=20) -> list[dict[str, Any]]"
+      description: "Read recent unreflected L1 episodes from Valkey working-memory ring (or session ring) with PG cold-cache fallback under caller tenant/project/domain/scope boundaries."
       errors: ["AuthzError", "ValidationError", "StoreUnavailable"]
     - name: "memory_add"
       type: "async function"
-      signature: "async def memory_add(ctx, *, content, kind='note', scope='agent', domain_id=None, specializations=None, brain_variant=None, type_hint=None, metadata=None) -> str"
-      description: "Append a poisoning-screened episode in caller scope with bounded content/metadata, domain_id, brain_variant, specializations, and optional non-authoritative type_hint."
+      signature: "async def memory_add(ctx, *, content, kind='note', scope='agent', domain_id=None, specializations=None, brain_variant=None, type_hint=None, session_id=None, metadata=None) -> str"
+      description: "Append a poisoning-screened episode in caller scope with optional session_id, write-through to Valkey L1 buffer, fail-open NATS wake publish, and epoch bump."
       errors: ["AuthzError", "GovernedWriteRejected", "ValidationError", "StoreUnavailable"]
     - name: "memory_feedback"
       type: "async function"
       signature: "async def memory_feedback(ctx, retrieval_id, outcome) -> None"
-      description: "Record outcome (useful|not_useful|harmful); enforces retrieval ownership, reverses prior applied_delta, requires >=2 agent_id harmful votes on shared scopes, and audits denials."
-      errors: ["AuthzError"]
+      description: "Record outcome (useful|not_useful|harmful); rejects kb-ret: and ep-ret: synthetic IDs with ValidationError, enforces retrieval ownership, reverses prior applied_delta, and invalidates tenant L2 cache epoch."
+      errors: ["AuthzError", "ValidationError"]
     - name: "memory_forget"
       type: "async function"
       signature: "async def memory_forget(ctx, memory_id, *, reason, superseded_by=None) -> None"

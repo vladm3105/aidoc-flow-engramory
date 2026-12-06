@@ -15,7 +15,7 @@ title: "Retrieval & Graph"
 
 document_control:
   status: Approved
-  version: "1.2"
+  version: "1.3"
   date_created: "2026-06-22T00:00:00"
   last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
@@ -47,8 +47,8 @@ interfaces:
   exports:
     - name: "memory_search"
       type: "async function"
-      signature: "async def memory_search(ctx: ActorContext, query: str, *, scope: str = 'agent', tenant_id: str | None = None, domain_id: str | None = None, brain_variant: str | None = None, specialization: str | None = None, memory_types: Sequence[str] | None = None, k: int = 8, token_budget: int | None = 2000, expand_graph: bool = False, include_knowledge: bool = False) -> list[MemoryHit]"
-      description: "Scoped hybrid memory retrieval backed by `Repository.get_memories_scored` (indexable HNSW cosine + GIN `ts_lex` + escaped `ILIKE` + confidence + source_trust + type-differentiated recency decay), optional `memory_types` filtering, optional `GraphPort` neighborhood expansion, and optional L0 knowledge fusion."
+      signature: "async def memory_search(ctx: ActorContext, query: str, *, scope: str = 'agent', tenant_id: str | None = None, domain_id: str | None = None, brain_variant: str | None = None, specialization: str | None = None, memory_types: Sequence[str] | None = None, k: int = 8, token_budget: int | None = 2000, expand_graph: bool = False, include_knowledge: bool = False, include_recent_l1: bool = True) -> list[MemoryHit]"
+      description: "Scoped hybrid memory retrieval backed by 3-tier fail-open Valkey cache (Tier 1 L1 working-memory ring with PG fallback, Tier 2 float32[1536] query embedding cache TTL 21600s, Tier 3 nonce-initialized epoch L2/L0 read cache TTL 120s) over `Repository.get_memories_scored`, optional `GraphPort` expansion, and optional L0 knowledge fusion."
       errors: ["StoreUnavailable: fail closed", "ValidationError", "AuthzError"]
     - name: "graph_neighbors"
       type: "async function"

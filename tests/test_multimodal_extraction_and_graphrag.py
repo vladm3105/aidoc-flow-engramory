@@ -441,19 +441,19 @@ async def test_litellm_adapter_describe_image_and_transcribe_audio(
     with pytest.raises(ValueError, match="non-empty"):
         await llm.transcribe_audio(audio_bytes=b"")
 
-    monkeypatch.setattr(
-        llm,
-        "_sync_request",
-        lambda path, payload: {"choices": [{"message": {"content": "Vision summary"}}]},
-    )
-    monkeypatch.setattr(
-        llm,
-        "_sync_multipart_request",
-        lambda path, **kwargs: {
+    async def _fake_post_json(path: str, payload: dict[str, object]) -> dict[str, object]:
+        del path, payload
+        return {"choices": [{"message": {"content": "Vision summary"}}]}
+
+    async def _fake_post_multipart(path: str, **kwargs: object) -> dict[str, object]:
+        del path, kwargs
+        return {
             "text": "Transcribed speech",
             "segments": [{"start": 0.0, "end": 5.0, "text": "Transcribed speech"}],
-        },
-    )
+        }
+
+    monkeypatch.setattr(llm, "_post_json", _fake_post_json)
+    monkeypatch.setattr(llm, "_post_multipart", _fake_post_multipart)
 
     desc = await llm.describe_image(image_bytes=b"PNG_DATA", mime_type="image/png")
     assert desc == "Vision summary"
