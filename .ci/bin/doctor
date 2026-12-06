@@ -60,8 +60,9 @@ on iac       && check_tool iac trivy "iac — mise install"
 want gh "needed for 'task ship' — mise install, then 'gh auth login'"
 ghish=0
 [[ $(ci_forge) == github ]] && ghish=1
-# Split forge (#48): Gitea integration + GitHub promotion; both remotes must exist.
-if [[ $(ci_config PROMOTION_FORGE "") == github ]]; then
+# Promotion forge & one-way mirror (ADR-06: Gitea-primary default; PROMOTION_FORGE=github opt-in split-forge).
+pforge=$(ci_config PROMOTION_FORGE "")
+if [[ $pforge == github ]]; then
   ghish=1
   if [[ ${GITHUB_ACTIONS:-} == true || ${GITEA_ACTIONS:-} == true ]]; then
     ok+=("split forge: server CI single-remote checkout")
@@ -84,8 +85,17 @@ if [[ $(ci_config PROMOTION_FORGE "") == github ]]; then
   else
     problems+=("PROMOTION_FORGE=github needs a Gitea integration remote named 'gitea' — git remote add gitea <gitea-url>")
   fi
+elif [[ $(ci_forge) == gitea ]]; then
+  ok+=("gitea-primary promotion (PROMOTION_FORGE=unset; promotion on $(ci_push_remote))")
+  if [[ $(ci_config MIRROR_ENABLED 1) == 1 ]]; then
+    mtarget=$(ci_config MIRROR_REMOTE github)
+    if git remote get-url "$mtarget" >/dev/null 2>&1; then
+      ok+=("one-way GitHub backup mirror configured ($mtarget)")
+    else
+      warnings+=("MIRROR_ENABLED=1 but mirror remote '$mtarget' is not configured")
+    fi
+  fi
 fi
-[[ $(git remote get-url origin 2>/dev/null) == *github.com* ]] && ghish=1
 if have gh && [[ $ghish == 1 ]]; then
   if gh auth status >/dev/null 2>&1; then ok+=("gh authenticated")
   else warnings+=("gh is not authenticated — run 'gh auth login' before ship/promote"); fi
@@ -121,7 +131,12 @@ if [[ $(ci_config REVIEW off) != off ]]; then
   if [[ $rcmd == *review-llm* ]]; then
     have curl || problems+=("review: curl needed by review-llm")
     [[ -n $(ci_config REVIEW_MODEL "") ]] || problems+=("review: REVIEW_MODEL not set in .ci-config")
-    [[ -n ${LLM_URL:-} ]] || warnings+=("review: LLM_URL not set in this environment — task review will fail until it is")
+    _eff_llm_url="${LLM_URL:-https://litellm.int.aiops-flow.io/v1}"
+    if [[ -n ${LLM_API_KEY:-} ]]; then
+      ok+=("review: endpoint ${_eff_llm_url}")
+    else
+      warnings+=("review: LLM_API_KEY not set in this environment (LLM_URL=${_eff_llm_url}) — task review will fail until it is")
+    fi
   fi
   [[ $(ci_config REVIEW off) == required ]] && ok+=("self-review required (max $(ci_config REVIEW_MAX_ROUNDS 3) rounds, reviewer: ${rcmd%% *})")
 fi

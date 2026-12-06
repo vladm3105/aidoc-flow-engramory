@@ -1,17 +1,17 @@
-# Server-side Gitea auto-merge workflow (Split-Forge / Gitea integration).
+# Server-side Gitea auto-merge workflow (Gitea-Primary Promotion + Integration).
 # Pure Node.js v24 (aidoc-gitea-runner:local provides node/curl/git/bash, no jq/python3).
 # NOTE: no 'permissions:' block — Gitea restricts the automatic token when one is present.
 name: auto-merge
 
 'on':
   pull_request:
-    branches: ["dev"]
+    branches: ["dev", "staging", "main"]
     types: [opened, synchronize, reopened, ready_for_review]
   status: {}
 
 concurrency:
-  group: gitea-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number || github.event.sha }}
-  cancel-in-progress: true
+  group: gitea-auto-merge-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
   auto-merge:
@@ -28,15 +28,26 @@ jobs:
           EVENT_STATE: ${{ github.event.state || '' }}
           DEFAULT_TOKEN: ${{ github.token }}
           AUTO_MERGE_SECRET: ${{ secrets.AUTO_MERGE_TOKEN }}
+          VARS_VERIFY_ATTESTATION_PUBKEY: ${{ vars.VERIFY_ATTESTATION_PUBKEY }}
+          VARS_VERIFY_ATTESTATION_KEY_ID: ${{ vars.VERIFY_ATTESTATION_KEY_ID }}
         run: |
           node - <<'EOF'
+          const crypto = require('node:crypto');
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const os = require('node:os');
+          const path = require('node:path');
+
           const server = (process.env.GITEA_SERVER_URL || '').replace(/\/+$/, '');
           const repo = process.env.GITEA_REPO || '';
           const eventName = process.env.EVENT_NAME || '';
           const eventPrNum = process.env.EVENT_PR_NUM || '';
           const eventSha = process.env.EVENT_SHA || '';
           const eventState = process.env.EVENT_STATE || '';
-          const token = (process.env.AUTO_MERGE_SECRET || process.env.DEFAULT_TOKEN || '').trim();
+          const defaultToken = (process.env.DEFAULT_TOKEN || '').trim();
+          const token = (process.env.AUTO_MERGE_SECRET || defaultToken).trim();
+          const varsPubkey = (process.env.VARS_VERIFY_ATTESTATION_PUBKEY || '').trim().toLowerCase();
+          const varsKeyId = (process.env.VARS_VERIFY_ATTESTATION_KEY_ID || '').trim();
 
           if (!server || !repo || !token) {
             console.error('auto-merge: missing GITEA_SERVER_URL, GITEA_REPO, or token');
@@ -50,8 +61,8 @@ jobs:
 
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-          async function api(method, path, body) {
-            const url = `${server}/api/v1${path}`;
+          async function api(method, reqPath, body) {
+            const url = `${server}/api/v1${reqPath}`;
             const headers = {
               Authorization: `token ${token}`,
               Accept: 'application/json',
@@ -59,15 +70,28 @@ jobs:
             if (body !== undefined) {
               headers['Content-Type'] = 'application/json';
             }
-            const res = await fetch(url, {
-              method,
-              headers,
-              body: body !== undefined ? JSON.stringify(body) : undefined,
-            });
-            const text = await res.text();
-            let data = null;
-            try { data = text ? JSON.parse(text) : null; } catch {}
-            return { status: res.status, data, text };
+            let lastErr = null;
+            for (let attempt = 1; attempt <= 4; attempt++) {
+              try {
+                const res = await fetch(url, {
+                  method,
+                  headers,
+                  body: body !== undefined ? JSON.stringify(body) : undefined,
+                });
+                const text = await res.text();
+                let data = null;
+                try { data = text ? JSON.parse(text) : null; } catch {}
+                if (res.status >= 500 && attempt < 4) {
+                  await sleep(attempt * 2000);
+                  continue;
+                }
+                return { status: res.status, data, text };
+              } catch (err) {
+                lastErr = err;
+                if (attempt < 4) await sleep(attempt * 2000);
+              }
+            }
+            throw lastErr || new Error(`api ${method} ${reqPath} failed`);
           }
 
           function parseCiConfig(raw) {
@@ -108,6 +132,118 @@ jobs:
             return latest;
           }
 
+          function dropNull(v) {
+            if (Array.isArray(v)) return v.map(dropNull);
+            if (v !== null && typeof v === 'object') {
+              const out = {};
+              for (const [k, val] of Object.entries(v)) {
+                if (val !== null && val !== undefined) out[k] = dropNull(val);
+              }
+              return out;
+            }
+            return v;
+          }
+
+          function canonicalize(v) {
+            const n = dropNull(v);
+            if (n === null || typeof n !== 'object') return JSON.stringify(n);
+            if (Array.isArray(n)) return '[' + n.map((i) => (i === null || i === undefined ? 'null' : canonicalize(i))).join(',') + ']';
+            const keys = Object.keys(n).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+            return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(n[k])).join(',') + '}';
+          }
+
+          async function verifyPromoActionsAndAttestation(cfg, baseRef, headRef, headSha) {
+            // 1) Require genuine Gitea Actions completion of branch-promotion.yml (defends against spoofed statuses)
+            let runGreen = false;
+            const runDeadline = Date.now() + 60_000;
+            while (Date.now() < runDeadline) {
+              const runsRes = await api('GET', `/repos/${repo}/actions/runs?limit=50`);
+              if (runsRes.status === 200) {
+                const runs = Array.isArray(runsRes.data?.workflow_runs) ? runsRes.data.workflow_runs : [];
+                runGreen = runs.some(
+                  (r) =>
+                    typeof r.path === 'string' &&
+                    r.path.startsWith('branch-promotion.yml@') &&
+                    r.event === 'pull_request' &&
+                    String(r.head_sha || '').toLowerCase() === headSha.toLowerCase() &&
+                    r.status === 'completed' &&
+                    r.conclusion === 'success'
+                );
+                if (runGreen) break;
+              }
+              await sleep(5000);
+            }
+            if (!runGreen) {
+              return { ok: false, reason: `Branch promotion policy workflow run did not complete with success for ${headSha.slice(0, 12)}` };
+            }
+
+            // 2) Directly verify Ed25519 refs/notes/gitea-verify proof
+            const cfgPub = (cfg.VERIFY_ATTESTATION_PUBKEY || '').trim().toLowerCase();
+            if (varsPubkey && cfgPub && varsPubkey !== cfgPub) {
+              return { ok: false, reason: 'VERIFY_ATTESTATION_PUBKEY mismatch between vars and base .ci-config' };
+            }
+            const pubHex = varsPubkey || cfgPub;
+            if (!/^[0-9a-f]{64}$/.test(pubHex)) {
+              return { ok: false, reason: 'missing/invalid VERIFY_ATTESTATION_PUBKEY' };
+            }
+            const keyId = (cfg.VERIFY_ATTESTATION_KEY_ID || varsKeyId || 'aiops-gitea-verify-v1').trim();
+            const allowExempt = cfg.REVIEW !== 'required';
+
+            const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitea-am-att-'));
+            try {
+              const gitToken = defaultToken || token;
+              const auth = Buffer.from(`x-access-token:${gitToken}`).toString('base64');
+              const gitEnv = {
+                ...process.env,
+                GIT_CONFIG_COUNT: '1',
+                GIT_CONFIG_KEY_0: `http.${server}/.extraheader`,
+                GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}`,
+              };
+              const repoUrl = `${server}/${repo}.git`;
+              execFileSync('git', ['-C', tmpdir, 'init', '-q'], { env: gitEnv });
+              execFileSync('git', ['-C', tmpdir, 'fetch', '--quiet', repoUrl, '+refs/notes/gitea-verify:refs/notes/gitea-verify'], { env: gitEnv });
+              execFileSync('git', ['-C', tmpdir, 'fetch', '--quiet', '--depth=5', repoUrl, headSha], { env: gitEnv });
+
+              const headTree = execFileSync('git', ['-C', tmpdir, 'rev-parse', `${headSha}^{tree}`], { env: gitEnv, encoding: 'utf8' }).trim().toLowerCase();
+              const candidates = [headSha];
+              let exactCommit = headSha.toLowerCase();
+              if (`${baseRef}:${headRef}` === 'main:staging') {
+                exactCommit = '';
+                const parentLine = execFileSync('git', ['-C', tmpdir, 'rev-list', '--parents', '-n1', headSha], { env: gitEnv, encoding: 'utf8' }).trim();
+                for (const psha of parentLine.split(/\s+/).slice(1)) {
+                  if (psha) candidates.push(psha);
+                }
+              }
+              const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+              const pubKey = crypto.createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(pubHex, 'hex')]), format: 'der', type: 'spki' });
+              for (const cand of candidates) {
+                let raw = '';
+                try {
+                  raw = execFileSync('git', ['-C', tmpdir, 'notes', '--ref=refs/notes/gitea-verify', 'show', cand], { env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+                } catch { continue; }
+                if (!raw) continue;
+                try {
+                  const env = JSON.parse(raw);
+                  const p = env?.payload;
+                  if (!env || env.algorithm !== 'ed25519' || !p || p.schema !== 'gitea-verify-attestation.v1') continue;
+                  if (!p.key_id || env.key_id !== p.key_id || (keyId && p.key_id !== keyId)) continue;
+                  if (p.repo !== repo) continue;
+                  if (String(p.tree_sha || '').toLowerCase() !== headTree) continue;
+                  if (exactCommit && String(p.commit_sha || '').toLowerCase() !== exactCommit) continue;
+                  if (p.signoff !== 'success') continue;
+                  const revOk = p.review === 'success' || (allowExempt && (p.review === 'exempt' || p.review === 'off'));
+                  if (!revOk) continue;
+                  if (crypto.verify(null, Buffer.from(canonicalize(p), 'utf8'), pubKey, Buffer.from(String(env.signature || ''), 'hex'))) {
+                    return { ok: true };
+                  }
+                } catch {}
+              }
+              return { ok: false, reason: `no valid Ed25519 refs/notes/gitea-verify proof for ${headSha.slice(0, 12)}` };
+            } finally {
+              fs.rmSync(tmpdir, { recursive: true, force: true });
+            }
+          }
+
           async function processPr(initialPr) {
             let pr = initialPr;
             const num = pr.number;
@@ -128,11 +264,7 @@ jobs:
               console.info(`auto-merge: PR #${num} is draft/WIP, skipping`);
               return;
             }
-            if (!/^(feature\/|fix\/|dependabot\/|renovate\/|staging$)/.test(headRef)) {
-              console.info(`auto-merge: PR #${num} head branch '${headRef}' not eligible, skipping`);
-              return;
-            }
-            const blockedLabels = new Set(['conflict:human', 'blocked: founder', 'hold', 'review:blocked']);
+            const blockedLabels = new Set(['conflict:human', 'blocked: founder', 'hold', 'review:blocked', 'ai:human-review-required']);
             const labels = (pr.labels || []).map((l) => l.name);
             if (labels.some((l) => blockedLabels.has(l))) {
               console.info(`auto-merge: PR #${num} has blocking label (${labels.join(',')}), skipping`);
@@ -145,13 +277,56 @@ jobs:
               return;
             }
             const cfg = parseCiConfig(Buffer.from(cfgRes.data.content, 'base64').toString('utf8'));
+            const promoBranches = splitList(cfg.PROMOTION_BRANCHES);
+            const promoAuto = splitList(cfg.PROMOTION_AUTONOMOUS);
             const shipAuto = splitList(cfg.SHIP_AUTONOMOUS_BRANCHES);
-            if (!shipAuto.includes(baseRef)) {
-              console.info(`auto-merge: PR #${num} base '${baseRef}' not in SHIP_AUTONOMOUS_BRANCHES, skipping`);
+            const baseBranchCfg = (cfg.BASE_BRANCH || 'dev').trim();
+
+            let isPromo = false;
+            const required = [];
+            let method = cfg.AUTO_MERGE_METHOD || 'merge';
+            if (!['merge', 'squash', 'rebase'].includes(method)) method = 'merge';
+            let deleteBranch = false;
+
+            if (promoBranches.includes(baseRef)) {
+              isPromo = true;
+              if (!promoAuto.includes(baseRef)) {
+                console.info(`auto-merge: PR #${num} target '${baseRef}' not in PROMOTION_AUTONOMOUS, skipping`);
+                return;
+              }
+              if (`${baseRef}:${headRef}` !== `staging:${baseBranchCfg}` && `${baseRef}:${headRef}` !== 'main:staging') {
+                console.info(`auto-merge: PR #${num} pair '${headRef} -> ${baseRef}' violates promotion chain, refusing`);
+                return;
+              }
+              for (const c of splitList(cfg.PROMOTION_REQUIRED_CHECKS || 'verify-source')) {
+                if (!required.includes(c)) required.push(c);
+              }
+              if ((cfg.PROMOTION_SOURCE_CHECK || '1') !== '0' && !required.includes('verify-source')) {
+                required.push('verify-source');
+              }
+              method = 'merge';
+              deleteBranch = false;
+            } else if (shipAuto.includes(baseRef)) {
+              if (!/^(feature\/|fix\/|dependabot\/|renovate\/|staging$)/.test(headRef)) {
+                console.info(`auto-merge: PR #${num} head branch '${headRef}' not eligible for integration auto-merge, skipping`);
+                return;
+              }
+              required.push('signoff');
+              if (cfg.REVIEW === 'required') required.push('review');
+              if (promoBranches.length > 0 && (cfg.INTEGRATION_SOURCE_CHECK || '1') !== '0') {
+                required.push('verify-integration-source');
+              }
+              for (const extra of splitList(cfg.RULESET_EXTRA_CHECKS)) {
+                const ctx = extra.replace(/^!/, '');
+                if (ctx && !required.includes(ctx)) required.push(ctx);
+              }
+              deleteBranch = headRef !== baseBranchCfg && !promoBranches.includes(headRef);
+            } else {
+              console.info(`auto-merge: PR #${num} base '${baseRef}' is not autonomous, skipping`);
               return;
             }
 
-            for (let attempt = 1; attempt <= 3 && pr.mergeable === null; attempt++) {
+            for (let attempt = 1; attempt <= 12 && pr.mergeable === null; attempt++) {
               await sleep(5000);
               const refetched = await api('GET', `/repos/${repo}/pulls/${num}`);
               if (refetched.status === 200 && refetched.data) pr = refetched.data;
@@ -165,23 +340,12 @@ jobs:
               return;
             }
 
-            const promoList = splitList(cfg.PROMOTION_BRANCHES);
-            const required = ['signoff'];
-            if (cfg.REVIEW === 'required') required.push('review');
-            if (promoList.length > 0 && (cfg.INTEGRATION_SOURCE_CHECK || '1') !== '0') {
-              required.push('verify-integration-source');
-            }
-            for (const extra of splitList(cfg.RULESET_EXTRA_CHECKS)) {
-              const ctx = extra.replace(/^!/, '');
-              if (ctx && !required.includes(ctx)) required.push(ctx);
-            }
-
             const pollDeadline = Date.now() + 180_000;
             while (true) {
               const latest = await fetchAllStatuses(headSha);
-              const failedAny = Object.entries(latest).filter(([, st]) => st === 'failure' || st === 'error');
-              if (failedAny.length > 0) {
-                console.info(`auto-merge: PR #${num} has failing status(es): ${failedAny.map(([k, v]) => `${k}=${v}`).join(', ')}`);
+              const failedRequired = required.filter((c) => latest[c] === 'failure' || latest[c] === 'error');
+              if (failedRequired.length > 0) {
+                console.info(`auto-merge: PR #${num} has failing required status(es): ${failedRequired.map((c) => `${c}=${latest[c]}`).join(', ')}`);
                 return;
               }
               const missingOrPending = required.filter((c) => latest[c] !== 'success');
@@ -194,32 +358,18 @@ jobs:
               const refetched = await api('GET', `/repos/${repo}/pulls/${num}`);
               if (refetched.status !== 200 || !refetched.data) return;
               pr = refetched.data;
-              if (pr.state !== 'open') {
-                console.info(`auto-merge: PR #${num} state=${pr.state} while waiting, exiting`);
-                return;
-              }
-              if ((pr.head?.sha || '') !== headSha) {
-                console.info(`auto-merge: PR #${num} head moved while waiting, exiting`);
-                return;
-              }
-              if (pr.draft || /^\s*(\[?WIP\]?:?|\bWIP\b)/i.test(pr.title || '')) {
-                console.info(`auto-merge: PR #${num} became draft/WIP while waiting, exiting`);
-                return;
-              }
-              if ((pr.labels || []).some((l) => blockedLabels.has(l.name))) {
-                console.info(`auto-merge: PR #${num} received blocking label while waiting, exiting`);
-                return;
-              }
-              if (pr.mergeable === false) {
-                console.info(`auto-merge: PR #${num} became unmergeable while waiting, exiting`);
-                return;
-              }
+              if (pr.state !== 'open' || (pr.head?.sha || '') !== headSha || pr.mergeable === false) return;
+              if (pr.draft || /^\s*(\[?WIP\]?:?|\bWIP\b)/i.test(pr.title || '')) return;
+              if ((pr.labels || []).some((l) => blockedLabels.has(l.name))) return;
             }
 
-            let method = cfg.AUTO_MERGE_METHOD || 'merge';
-            if (!['merge', 'squash', 'rebase'].includes(method)) method = 'merge';
-            if (headRef === 'staging' || headRef === 'main') method = 'merge';
-            const deleteBranch = headRef !== 'staging' && headRef !== 'main';
+            if (isPromo) {
+              const proof = await verifyPromoActionsAndAttestation(cfg, baseRef, headRef, headSha);
+              if (!proof.ok) {
+                console.error(`auto-merge: PR #${num} promotion anti-spoof check failed: ${proof.reason}`);
+                process.exit(1);
+              }
+            }
 
             const mergeRes = await api('POST', `/repos/${repo}/pulls/${num}/merge`, {
               Do: method,
@@ -243,27 +393,29 @@ jobs:
             }
             console.info(`auto-merge: merged PR #${num} (${headRef} -> ${baseRef}) via ${method}`);
 
-            let mergeSha = '';
-            for (let attempt = 0; attempt < 3; attempt++) {
-              const mergedPr = await api('GET', `/repos/${repo}/pulls/${num}`);
-              mergeSha = mergedPr.data?.merge_commit_sha || '';
-              if (mergeSha) break;
-              await sleep(1000);
-            }
-            if (mergeSha) {
-              await api('POST', `/repos/${repo}/statuses/${mergeSha}`, {
-                state: 'success',
-                context: 'signoff',
-                description: `merged PR #${num} on observed green required checks`,
-              });
-              if (cfg.REVIEW === 'required') {
+            if (!isPromo) {
+              let mergeSha = '';
+              for (let attempt = 0; attempt < 3; attempt++) {
+                const mergedPr = await api('GET', `/repos/${repo}/pulls/${num}`);
+                mergeSha = mergedPr.data?.merge_commit_sha || '';
+                if (mergeSha) break;
+                await sleep(1000);
+              }
+              if (mergeSha) {
                 await api('POST', `/repos/${repo}/statuses/${mergeSha}`, {
                   state: 'success',
-                  context: 'review',
-                  description: 'AI review verified prior to autonomous merge',
+                  context: 'signoff',
+                  description: `merged PR #${num} on observed green required checks`,
                 });
+                if (cfg.REVIEW === 'required') {
+                  await api('POST', `/repos/${repo}/statuses/${mergeSha}`, {
+                    state: 'success',
+                    context: 'review',
+                    description: 'AI review verified prior to autonomous merge',
+                  });
+                }
+                console.info(`auto-merge: attested merge commit ${mergeSha.slice(0, 12)}`);
               }
-              console.info(`auto-merge: attested merge commit ${mergeSha.slice(0, 12)}`);
             }
           }
 

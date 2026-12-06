@@ -62,15 +62,20 @@ fi
 # Gitea source with its GitHub copy, so it runs on the integration side first; only the
 # dev -> first-promotion hop has a Gitea source. Every later step runs on the promotion forge.
 mirror_json=""
-# PLAN-007 (split forge, pr mode): exactly one server verify per promotion, on the promotion PR (the
-# promotion rulesets require it before merge). No verify runs on the mirrored dev, so the first hop is
-# gated on what dev already proved on Gitea: signoff (+ review) on the exact source SHA. Later hops need
-# no pre-check: their source only moves through PRs that required verify.
-split_hop=0; int_checks='{}'; int_fail=()
+# PLAN-007 / PLAN-063 (split forge, pr mode): integration verification runs on Gitea dev (`signoff`,
+# `review`, and PROMOTION_GITEA_REQUIRED_CHECKS=verify) with signed Ed25519 refs/notes/gitea-verify
+# attestation. `dev -> staging` checks exact Gitea commit + mirrored note; `staging -> main`
+# verifies attested Gitea lineage (tree_sha / ancestor note) before opening/arming the PR.
+split_hop=0; split_is_first_hop=0; int_checks='{}'; int_fail=()
+att_pub=$(ci_config VERIFY_ATTESTATION_PUBKEY "")
+att_pub=$(printf '%s' "$att_pub" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+att_kid=$(ci_config VERIFY_ATTESTATION_KEY_ID "aiops-gitea-verify-v1")
+gitea_req=$(ci_list PROMOTION_GITEA_REQUIRED_CHECKS "verify")
 if ci_split_forge; then
   [[ $mode == pr ]] || die "split forge requires PROMOTION_MODE=pr (one verify per promotion PR; PLAN-007)"
   split_hop=1
   if [[ $source == "$(ci_base_branch)" ]]; then
+    split_is_first_hop=1
     mirror_json=$(mirror_gate_status "$source")
     gremote=$(ci_push_remote)
     git fetch "$gremote" "$source" --quiet || die "cannot fetch $gremote/$source"
@@ -131,11 +136,51 @@ if ci_split_forge; then
       int_checks=$(jq -c --arg c "$c" --arg s "$st" '. + {($c): $s}' <<<"$int_checks")
       [[ $st == success ]] || int_fail+=("integration check $c is $st on $gremote/$source (${gsha:0:12})")
     done
+    # Require PROMOTION_GITEA_REQUIRED_CHECKS (default: verify) directly on Gitea base branch tip
+    for c in $gitea_req; do
+      [[ $c == signoff || $c == review ]] && continue
+      st=$(forge_check_status "$gsha" "$c" 2>/dev/null) || st=missing
+      int_checks=$(jq -c --arg c "$c" --arg s "$st" '. + {($c): $s}' <<<"$int_checks")
+      [[ $st == success ]] || int_fail+=("integration check $c is $st on $gremote/$source (${gsha:0:12})")
+    done
   else
     mirror_json='{"configured":false,"equal":null,"lag_min":null,"detail":"source lives on the promotion forge"}'
   fi
   ci_enter_promotion_forge || die "split forge: cannot switch to the promotion forge"
 fi
+
+verify_split_attestation_lineage() {
+  local rmt="$1" target_sha="$2" exact="$3"
+  local target_tree gh_repo nref="refs/notes/aidoc-promote/gitea-verify" cand_list cand note_json ver_bin
+  ver_bin="$(dirname "${BASH_SOURCE[0]}")/verify-gitea-attestation"
+  [[ -n $att_pub ]] || { echo "missing"; return 1; }
+  target_tree=$(git rev-parse "${target_sha}^{tree}" 2>/dev/null) || { echo "missing"; return 1; }
+  gh_repo=$(git config --get "remote.$rmt.url" 2>/dev/null | sed -E -e 's#^https?://[^/]+/##' -e 's#^ssh://[^/]+/##' -e 's#^git@[^:]+:##' -e 's#\.git$##')
+  [[ -n $gh_repo && $gh_repo != /* && $gh_repo != file://* ]] || gh_repo=$(forge_repo 2>/dev/null) || { echo "missing"; return 1; }
+  if ! git fetch --quiet "$rmt" "+refs/notes/gitea-verify:$nref" 2>/dev/null; then
+    echo "missing"
+    return 1
+  fi
+  if [[ $exact == 1 ]]; then
+    cand_list="$target_sha"
+  else
+    cand_list=$(git rev-list --max-count=30 "$target_sha" 2>/dev/null || echo "$target_sha")
+  fi
+  while IFS= read -r cand; do
+    [[ -n $cand ]] || continue
+    note_json=$(git notes --ref="$nref" show "$cand" 2>/dev/null || true)
+    [[ -n $note_json ]] || continue
+    local -a vargs=(--verify --attestation - --pubkey-hex "$att_pub" --key-id "$att_kid" --repo "$gh_repo" --tree-sha "$target_tree")
+    [[ $exact == 1 ]] && vargs+=(--commit-sha "$target_sha")
+    [[ $(ci_config REVIEW off) != required ]] && vargs+=(--allow-review-exempt)
+    if printf '%s' "$note_json" | bash "$ver_bin" "${vargs[@]}" >/dev/null 2>&1; then
+      echo "success"
+      return 0
+    fi
+  done <<<"$cand_list"
+  echo "failure"
+  return 1
+}
 
 if [[ $ready == 1 ]]; then  # read-only: same gates, JSON out, nothing pushed or opened
   if [[ $(ci_forge) == github ]]; then command -v gh >/dev/null || die "gh CLI needed to verify server checks"; fi
@@ -149,21 +194,84 @@ if [[ $ready == 1 ]]; then  # read-only: same gates, JSON out, nothing pushed or
     head_st=mismatch; ready_ok=false
     reasons=$(jq -c --arg r "$remote/$source" '. + ["HEAD is not \($r) (promote only merged content)"]' <<<"$reasons")
   fi
-  if [[ $split_hop == 1 ]]; then  # verify is required on the promotion PR instead (PLAN-007)
-    checks=$int_checks
-    for r in "${int_fail[@]+"${int_fail[@]}"}"; do
-      ready_ok=false; reasons=$(jq -c --arg r "$r" '. + [$r]' <<<"$reasons")
-    done
-  else
-  for check in $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
-    if [[ $(ci_forge) == github ]]; then st=$(ci_remote_check "$head" "$check")
-    else st=$(forge_check_status "$head" "$check" 2>/dev/null) || st=unknown; fi
-    checks=$(jq -c --arg c "$check" --arg s "$st" '. + {($c): $s}' <<<"$checks")
-    if [[ $st != success ]]; then
-      ready_ok=false
-      reasons=$(jq -c --arg c "$check" --arg s "$st" '. + ["check \($c) is \($s) on HEAD"]' <<<"$reasons")
+  if [[ $split_hop == 1 ]]; then
+    if [[ $split_is_first_hop == 1 ]]; then
+      checks=$int_checks
+      for r in "${int_fail[@]+"${int_fail[@]}"}"; do
+        ready_ok=false; reasons=$(jq -c --arg r "$r" '. + [$r]' <<<"$reasons")
+      done
+      if [[ -n $att_pub ]]; then
+        att_st=$(verify_split_attestation_lineage "$remote" "$src" 1) || true
+        checks=$(jq -c --arg s "$att_st" '. + {"gitea-attestation": $s}' <<<"$checks")
+        if [[ $att_st != success ]]; then
+          ready_ok=false
+          reasons=$(jq -c --arg s "$att_st" '. + ["Gitea Ed25519 attestation (refs/notes/gitea-verify) is \($s) on promotion replica — run task mirror"]' <<<"$reasons")
+        fi
+      fi
+    else
+      if [[ -n $att_pub ]]; then
+        att_exact=0
+        [[ $source == "$(ci_base_branch)" ]] && att_exact=1
+        att_st=$(verify_split_attestation_lineage "$remote" "$head" "$att_exact") || true
+        checks=$(jq -c --arg s "$att_st" '. + {"gitea-attestation": $s}' <<<"$checks")
+        if [[ $att_st != success ]]; then
+          ready_ok=false
+          reasons=$(jq -c --arg s "$att_st" '. + ["Gitea Ed25519 attestation lineage (refs/notes/gitea-verify) is \($s) on HEAD"]' <<<"$reasons")
+        fi
+      else
+        non_src_checks=0
+        for check in $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
+          [[ $check == verify-source ]] && continue
+          non_src_checks=$((non_src_checks + 1))
+          st=$(ci_remote_check "$head" "$check")
+          checks=$(jq -c --arg c "$check" --arg s "$st" '. + {($c): $s}' <<<"$checks")
+          if [[ $st != success ]]; then
+            ready_ok=false
+            reasons=$(jq -c --arg c "$check" --arg s "$st" '. + ["check \($c) is \($s) on HEAD"]' <<<"$reasons")
+          fi
+        done
+        if [[ $non_src_checks -eq 0 ]]; then
+          checks=$(jq -c '. + {"gitea-attestation": "missing"}' <<<"$checks")
+          ready_ok=false
+          reasons=$(jq -c '. + ["VERIFY_ATTESTATION_PUBKEY not configured for Split-Forge staging -> main attestation gate"]' <<<"$reasons")
+        fi
+      fi
     fi
-  done
+  else
+    if [[ $(ci_forge) == gitea && $mode == pr ]]; then
+      gitea_checks=" "
+      for check in $gitea_req $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
+        [[ $check == verify-source ]] && continue
+        [[ $gitea_checks == *" $check "* ]] && continue
+        gitea_checks+="$check "
+        st=$(forge_check_status "$head" "$check" 2>/dev/null) || st=unknown
+        checks=$(jq -c --arg c "$check" --arg s "$st" '. + {($c): $s}' <<<"$checks")
+        if [[ $st != success ]]; then
+          ready_ok=false
+          reasons=$(jq -c --arg c "$check" --arg s "$st" '. + ["check \($c) is \($s) on HEAD"]' <<<"$reasons")
+        fi
+      done
+      if [[ -n $att_pub ]]; then
+        att_exact=0
+        [[ $source == "$(ci_base_branch)" ]] && att_exact=1
+        att_st=$(verify_split_attestation_lineage "$remote" "$head" "$att_exact") || true
+        checks=$(jq -c --arg s "$att_st" '. + {"gitea-attestation": $s}' <<<"$checks")
+        if [[ $att_st != success ]]; then
+          ready_ok=false
+          reasons=$(jq -c --arg s "$att_st" '. + ["Gitea Ed25519 attestation lineage (refs/notes/gitea-verify) is \($s) on HEAD"]' <<<"$reasons")
+        fi
+      fi
+    else
+      for check in $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
+        if [[ $(ci_forge) == github ]]; then st=$(ci_remote_check "$head" "$check")
+        else st=$(forge_check_status "$head" "$check" 2>/dev/null) || st=unknown; fi
+        checks=$(jq -c --arg c "$check" --arg s "$st" '. + {($c): $s}' <<<"$checks")
+        if [[ $st != success ]]; then
+          ready_ok=false
+          reasons=$(jq -c --arg c "$check" --arg s "$st" '. + ["check \($c) is \($s) on HEAD"]' <<<"$reasons")
+        fi
+      done
+    fi
   fi
   if [[ $mode == ff ]]; then
     if tgt=$(git rev-parse --verify -q "$remote/$target" 2>/dev/null); then
@@ -181,10 +289,15 @@ if [[ $ready == 1 ]]; then  # read-only: same gates, JSON out, nothing pushed or
       reasons=$(jq -c '. + ["could not list promotion PRs (transport)"]' <<<"$reasons")
     fi
   fi
-  [[ -n $mirror_json ]] || mirror_json=$(mirror_gate_status "$source")
-  if [[ $(jq -r .configured <<<"$mirror_json") == true && $(jq -r .equal <<<"$mirror_json") != true ]]; then
-    ready_ok=false
-    reasons=$(jq -c --arg d "$(jq -r .detail <<<"$mirror_json")" '. + ["mirror: \($d)"]' <<<"$reasons")
+  mirror_gate=$(ci_config MIRROR_GATE_ON_PROMOTE 1)
+  if [[ $mirror_gate != 1 ]]; then
+    mirror_json='{"configured":false,"equal":null,"lag_min":null,"detail":"mirror gate disabled (MIRROR_GATE_ON_PROMOTE=0)"}'
+  else
+    [[ -n $mirror_json ]] || mirror_json=$(mirror_gate_status "$source")
+    if [[ $(jq -r .configured <<<"$mirror_json") == true && $(jq -r .equal <<<"$mirror_json") != true ]]; then
+      ready_ok=false
+      reasons=$(jq -c --arg d "$(jq -r .detail <<<"$mirror_json")" '. + ["mirror: \($d)"]' <<<"$reasons")
+    fi
   fi
   jq -n --arg t "$target" --arg s "$source" --arg m "$mode" --arg h "$head_st" --arg f "$ff_st" \
     --argjson ready "$ready_ok" --argjson reasons "$reasons" --argjson checks "$checks" --argjson pr "$existing" \
@@ -207,28 +320,87 @@ src=$(git rev-parse --verify -q "$remote/$source") || die "$remote/$source not f
 
 # --- server verification of the exact commit ----------------------------------------------
 if [[ $split_hop == 1 ]]; then
-  for r in "${int_fail[@]+"${int_fail[@]}"}"; do die "$r — ship it on Gitea first"; done
-  [[ $int_checks == '{}' ]] || echo "promote: integration checks green on Gitea: $(jq -r 'keys | join(", ")' <<<"$int_checks")"
-  echo "promote: server verify runs once, on the promotion PR (required before merge)"
-fi
-[[ $split_hop == 1 ]] || for check in $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
-  if [[ $(ci_forge) == github ]]; then state=$(ci_remote_check "$head" "$check")
-  else state=$(forge_check_status "$head" "$check" 2>/dev/null) || state=missing; fi
-  case $state in
-    success) echo "promote: server check '$check' is green on ${head:0:12}" ;;
-    pending) die "server check '$check' is still running on ${head:0:12} — wait for it, then re-run" ;;
-    failure) die "server check '$check' FAILED on ${head:0:12} — fix $source first (revert or fix forward)" ;;
-    *)       die "server check '$check' has not run on ${head:0:12} — did verify.yml run for this commit? (Actions tab)" ;;
-  esac
-done
-
-# --- mirror freshness (D2): the replica must carry the exact commit -----------------------
-[[ -n $mirror_json ]] || mirror_json=$(mirror_gate_status "$source")
-if [[ $(jq -r .configured <<<"$mirror_json") == true ]]; then
-  if [[ $(jq -r .equal <<<"$mirror_json") == true ]]; then
-    echo "promote: mirror replica matches $source (${head:0:12})"
+  if [[ $split_is_first_hop == 1 ]]; then
+    for r in "${int_fail[@]+"${int_fail[@]}"}"; do die "$r — ship it on Gitea first"; done
+    [[ $int_checks == '{}' ]] || echo "promote: integration checks green on Gitea: $(jq -r 'keys | join(", ")' <<<"$int_checks")"
+    if [[ -n $att_pub ]]; then
+      att_st=$(verify_split_attestation_lineage "$remote" "$head" 1) || true
+      [[ $att_st == success ]] || die "Gitea Ed25519 attestation (refs/notes/gitea-verify) is $att_st on $remote (${head:0:12}) — run task mirror"
+      int_checks=$(jq -c '. + {"gitea-attestation": "success"}' <<<"$int_checks")
+      echo "promote: Gitea Ed25519 attestation verified on $remote for ${head:0:12}"
+    fi
+    echo "promote: verify-source validates Gitea Ed25519 attestation on the promotion PR"
   else
-    die "mirror not verified for '$source': $(jq -r .detail <<<"$mirror_json")"
+    if [[ -n $att_pub ]]; then
+      att_exact=0
+      [[ $source == "$(ci_base_branch)" ]] && att_exact=1
+      att_st=$(verify_split_attestation_lineage "$remote" "$head" "$att_exact") || true
+      [[ $att_st == success ]] || die "Gitea Ed25519 attestation lineage (refs/notes/gitea-verify) is $att_st on ${head:0:12} — re-verify Gitea dev or run task mirror"
+      int_checks='{"gitea-attestation":"success"}'
+      echo "promote: Gitea Ed25519 attestation lineage verified on ${head:0:12}"
+    else
+      non_src_checks=0
+      for check in $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
+        [[ $check == verify-source ]] && continue
+        non_src_checks=$((non_src_checks + 1))
+        state=$(ci_remote_check "$head" "$check")
+        int_checks=$(jq -c --arg c "$check" --arg s "$state" '. + {($c): $s}' <<<"$int_checks")
+        case $state in
+          success) echo "promote: server check '$check' is green on ${head:0:12}" ;;
+          pending) die "server check '$check' is still running on ${head:0:12} — wait for it, then re-run" ;;
+          failure) die "server check '$check' FAILED on ${head:0:12} — fix $source first (revert or fix forward)" ;;
+          *)       die "server check '$check' has not run on ${head:0:12} — did verify.yml run for this commit? (Actions tab)" ;;
+        esac
+      done
+      [[ $non_src_checks -gt 0 ]] || die "VERIFY_ATTESTATION_PUBKEY not configured for Split-Forge staging -> main attestation gate"
+    fi
+  fi
+else
+  if [[ $(ci_forge) == gitea && $mode == pr ]]; then
+    gitea_checks=" "
+    for check in $gitea_req $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
+      [[ $check == verify-source ]] && continue
+      [[ $gitea_checks == *" $check "* ]] && continue
+      gitea_checks+="$check "
+      state=$(forge_check_status "$head" "$check" 2>/dev/null) || state=missing
+      case $state in
+        success) echo "promote: server check '$check' is green on ${head:0:12}" ;;
+        pending) die "server check '$check' is still running on ${head:0:12} — wait for it, then re-run" ;;
+        failure) die "server check '$check' FAILED on ${head:0:12} — fix $source first (revert or fix forward)" ;;
+        *)       die "server check '$check' has not run on ${head:0:12} — did verify.yml run for this commit? (Actions tab)" ;;
+      esac
+    done
+    if [[ -n $att_pub ]]; then
+      att_exact=0
+      [[ $source == "$(ci_base_branch)" ]] && att_exact=1
+      att_st=$(verify_split_attestation_lineage "$remote" "$head" "$att_exact") || true
+      [[ $att_st == success ]] || die "Gitea Ed25519 attestation lineage (refs/notes/gitea-verify) is $att_st on ${head:0:12} — re-verify Gitea $source"
+      echo "promote: Gitea Ed25519 attestation lineage verified on ${head:0:12}"
+    fi
+  else
+    for check in $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
+      if [[ $(ci_forge) == github ]]; then state=$(ci_remote_check "$head" "$check")
+      else state=$(forge_check_status "$head" "$check" 2>/dev/null) || state=missing; fi
+      case $state in
+        success) echo "promote: server check '$check' is green on ${head:0:12}" ;;
+        pending) die "server check '$check' is still running on ${head:0:12} — wait for it, then re-run" ;;
+        failure) die "server check '$check' FAILED on ${head:0:12} — fix $source first (revert or fix forward)" ;;
+        *)       die "server check '$check' has not run on ${head:0:12} — did verify.yml run for this commit? (Actions tab)" ;;
+      esac
+    done
+  fi
+fi
+
+# --- mirror freshness (D2): only block promote when MIRROR_GATE_ON_PROMOTE=1 ---
+mirror_gate=$(ci_config MIRROR_GATE_ON_PROMOTE 1)
+if [[ $mirror_gate == 1 ]]; then
+  [[ -n $mirror_json ]] || mirror_json=$(mirror_gate_status "$source")
+  if [[ $(jq -r .configured <<<"$mirror_json") == true ]]; then
+    if [[ $(jq -r .equal <<<"$mirror_json") == true ]]; then
+      echo "promote: mirror replica matches $source (${head:0:12})"
+    else
+      die "mirror not verified for '$source': $(jq -r .detail <<<"$mirror_json")"
+    fi
   fi
 fi
 
@@ -258,17 +430,25 @@ else
   fi
   rm -f "$body_file"
   if [[ $auto == 1 ]]; then
-    [[ $(ci_forge) == github ]] || die "autopromote arms GitHub auto-merge; promotion forge is $(ci_forge)"
     [[ -n $existing ]] || die "promotion PR number unknown; cannot arm auto-merge"
-    repo_allow=$(gh api "repos/{owner}/{repo}" --jq 'if has("allow_auto_merge") then (.allow_auto_merge | tostring) else "" end' 2>/dev/null || true)
-    [[ $repo_allow == false ]] && die "cannot arm auto-merge on PR #$existing (repo setting allow_auto_merge=false — run task rulesets -- --apply)"
-    br_prot=$(gh api "repos/{owner}/{repo}/branches/$target" --jq 'if has("protected") then (.protected | tostring) else "" end' 2>/dev/null || true)
-    if [[ $br_prot == false ]]; then
-      echo "promote: PR #$existing open ($source -> $target); base branch has protected=false (GitHub Free private repo) — .github/workflows/auto-merge.yml will merge on green"
+    if [[ $(ci_forge) == gitea ]]; then
+      echo "promote: Gitea promotion PR #$existing open ($source -> $target) — .gitea/workflows/auto-merge.yml will merge (--merge) when all required checks pass"
+      if [[ ${AUTOPROMOTE_WATCH:-0} == 1 ]]; then
+        CI_FORGE=gitea bash "$(dirname "${BASH_SOURCE[0]}")/pr-status" --forge gitea --watch
+      fi
+    elif [[ $(ci_forge) == github ]]; then
+      repo_allow=$(gh api "repos/{owner}/{repo}" --jq 'if has("allow_auto_merge") then (.allow_auto_merge | tostring) else "" end' 2>/dev/null || true)
+      [[ $repo_allow == false ]] && die "cannot arm auto-merge on PR #$existing (repo setting allow_auto_merge=false — run task rulesets -- --apply)"
+      br_prot=$(gh api "repos/{owner}/{repo}/branches/$target" --jq 'if has("protected") then (.protected | tostring) else "" end' 2>/dev/null || true)
+      if [[ $br_prot == false ]]; then
+        echo "promote: PR #$existing open ($source -> $target); base branch has protected=false (GitHub Free private repo) — .github/workflows/auto-merge.yml will merge on green"
+      else
+        # Merge commit, never squash; no --delete-branch: the head is the promotion source branch.
+        gh pr merge "$existing" --auto --merge >/dev/null || die "cannot arm auto-merge on PR #$existing (repo setting allow_auto_merge?)"
+        echo "promote: auto-merge armed on PR #$existing ($source -> $target); it merges when every required check is green"
+      fi
     else
-      # Merge commit, never squash; no --delete-branch: the head is the promotion source branch.
-      gh pr merge "$existing" --auto --merge >/dev/null || die "cannot arm auto-merge on PR #$existing (repo setting allow_auto_merge?)"
-      echo "promote: auto-merge armed on PR #$existing ($source -> $target); it merges when every required check is green"
+      die "autopromote does not support forge '$(ci_forge)'"
     fi
   else
     echo "promote: a human approves and merges the promotion PR (required: server checks on the PR)"

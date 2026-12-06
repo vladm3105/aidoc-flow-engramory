@@ -7,24 +7,15 @@ name: Branch promotion policy
 
 # NOTE: no 'permissions:' block — Gitea restricts the automatic token when
 # one is present (statuses POST gets 403, probed live); omission posts fine.
-# Gitea twin of templates/github/workflows/branch-promotion.yml: identical
-# jurisdiction plus explicit same-named status posts, because Gitea matches
-# required checks against statuses only (check-run names do not satisfy
-# them). Installed when the target forge is gitea (install.sh --forge
-# gitea or a Gitea remote).
+# Gitea-primary promotion & integration source policy workflow (ADR-06 / PLAN-064).
 
 env:
-  # Space-separated promotion branches, baked by install.sh ("none" when
-  # empty). Jurisdiction guards key off this; the chain arms below assume
-  # the standard dev/staging/main names (installer warns otherwise).
-  PROMOTION_TARGETS: "staging main"
-  # Canon the ancestry guard is fetched from when the base predates .ci/ entirely (the
-  # adoption PR itself has no base .ci/SOURCE to read). Baked by install.sh from the canon
-  # origin; the release tag still comes from the head's .ci/VERSION.
+  PROMOTION_TARGETS: staging main
   CANON_SOURCE: https://github.com/vladm3105/aidoc-hybrid-ci.git
 
 jobs:
   verify-source:
+    if: ${{ contains(fromJson('["staging","main"]'), github.base_ref) }}
     runs-on: [self-hosted, ci, ephemeral]
     steps:
       - name: Require the preceding promotion branch
@@ -38,7 +29,7 @@ jobs:
         run: |
           case " $PROMOTION_TARGETS " in
             *" $BASE_BRANCH "*) ;;
-            *) exit 0 ;;  # not a promotion target; verify-integration-source judges
+            *) exit 0 ;;
           esac
           if [ "$HEAD_REPOSITORY" != "$TARGET_REPOSITORY" ]; then
             echo "Promotion pull requests must originate from this repository."
@@ -54,6 +45,157 @@ jobs:
               ;;
           esac
 
+      - name: Verify Gitea Ed25519 attestation (refs/notes/gitea-verify)
+        env:
+          ORIGIN_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_REPOSITORY: ${{ github.repository }}
+          VAR_VERIFY_ATTESTATION_PUBKEY: ${{ vars.VERIFY_ATTESTATION_PUBKEY }}
+          VAR_VERIFY_ATTESTATION_KEY_ID: ${{ vars.VERIFY_ATTESTATION_KEY_ID }}
+        run: |
+          set -euo pipefail
+
+          case " $PROMOTION_TARGETS " in
+            *" $BASE_BRANCH "*) ;;
+            *) exit 0 ;;
+          esac
+
+          parse_cfg_key() {
+            local raw="$1" key="$2" default="${3:-}" val=""
+            val=$(printf '%s\n' "$raw" | sed -n "s/^[[:space:]]*${key}=//p" | head -n1 | tr -d '\r')
+            val="${val#\"}" ; val="${val%\"}"
+            val="${val#\'}" ; val="${val%\'}"
+            if [ -n "$val" ]; then printf '%s' "$val"; else printf '%s' "$default"; fi
+          }
+
+          workdir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/gitea-verify-src.XXXXXX")
+          trap 'rm -rf "$workdir"' EXIT
+
+          repo_url="${SERVER_URL%/}/${TARGET_REPOSITORY}.git"
+          git_auth=$(printf 'x-access-token:%s' "$ORIGIN_TOKEN" | base64 | tr -d '\n')
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${SERVER_URL%/}/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${git_auth}"
+
+          git -C "$workdir" init -q
+          git -C "$workdir" fetch --quiet --depth=1 "$repo_url" "refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+          git -C "$workdir" fetch --quiet "$repo_url" "+refs/notes/gitea-verify:refs/notes/gitea-verify" || {
+            echo "::error::verify-source: refs/notes/gitea-verify not present on ${TARGET_REPOSITORY}" >&2
+            exit 1
+          }
+          git -C "$workdir" fetch --quiet --depth=5 "$repo_url" "$HEAD_SHA"
+
+          cfg_raw=$(git -C "$workdir" show "origin/${BASE_BRANCH}:.ci-config" 2>/dev/null || true)
+          cfg_pubkey=$(parse_cfg_key "$cfg_raw" VERIFY_ATTESTATION_PUBKEY "" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+          cfg_key_id=$(parse_cfg_key "$cfg_raw" VERIFY_ATTESTATION_KEY_ID "")
+          review_mode=$(parse_cfg_key "$cfg_raw" REVIEW "off")
+
+          var_pubkey=$(printf '%s' "${VAR_VERIFY_ATTESTATION_PUBKEY:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+          if [ -n "$var_pubkey" ] && [ -n "$cfg_pubkey" ] && [ "$var_pubkey" != "$cfg_pubkey" ]; then
+            echo "::error::verify-source: VERIFY_ATTESTATION_PUBKEY mismatch between vars and ${BASE_BRANCH}:.ci-config" >&2
+            exit 1
+          fi
+          pubkey="${var_pubkey:-$cfg_pubkey}"
+          key_id="${cfg_key_id:-${VAR_VERIFY_ATTESTATION_KEY_ID:-aiops-gitea-verify-v1}}"
+
+          if ! printf '%s' "$pubkey" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::verify-source: VERIFY_ATTESTATION_PUBKEY missing or invalid on vars and ${BASE_BRANCH}:.ci-config" >&2
+            exit 1
+          fi
+
+          head_tree_sha=$(git -C "$workdir" rev-parse "${HEAD_SHA}^{tree}" | tr '[:upper:]' '[:lower:]')
+          if ! printf '%s' "$head_tree_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::verify-source: could not resolve tree SHA for ${HEAD_SHA}" >&2
+            exit 1
+          fi
+
+          trusted_verifier="$workdir/verify-gitea-attestation"
+          has_trusted_verifier=0
+          if git -C "$workdir" show "origin/${BASE_BRANCH}:.ci/bin/verify-gitea-attestation" >"$trusted_verifier" 2>/dev/null \
+             && [ -s "$trusted_verifier" ]; then
+            has_trusted_verifier=1
+          fi
+
+          candidates=("$HEAD_SHA")
+          exact_commit="$HEAD_SHA"
+          if [ "${BASE_BRANCH}:${HEAD_BRANCH}" = "main:staging" ]; then
+            exact_commit=""
+            # staging -> main: accept HEAD_SHA or its immediate parent(s) (never 30-commit historical scan).
+            for psha in $(git -C "$workdir" rev-list --parents -n1 "$HEAD_SHA" | cut -s -d' ' -f2-); do
+              [ -n "$psha" ] || continue
+              candidates+=("$psha")
+            done
+          fi
+
+          allow_exempt_flag=""
+          if [ "$review_mode" != "required" ]; then
+            allow_exempt_flag="--allow-review-exempt"
+          fi
+
+          for cand in "${candidates[@]}"; do
+            cand_lc=$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')
+            att_json=$(git -C "$workdir" notes --ref=refs/notes/gitea-verify show "$cand_lc" 2>/dev/null || true)
+            [ -n "$att_json" ] || continue
+
+            if [ "$has_trusted_verifier" -eq 1 ]; then
+              vargs=(--verify --attestation - --pubkey-hex "$pubkey" --key-id "$key_id" --repo "$TARGET_REPOSITORY" --tree-sha "$head_tree_sha")
+              [ -n "$exact_commit" ] && vargs+=(--commit-sha "$exact_commit")
+              [ -n "$allow_exempt_flag" ] && vargs+=("$allow_exempt_flag")
+              if printf '%s' "$att_json" | bash "$trusted_verifier" "${vargs[@]}"; then
+                echo "verify-source: Gitea Ed25519 attestation verified for commit ${cand_lc:0:12} (tree ${head_tree_sha:0:12}, key_id=${key_id})"
+                exit 0
+              fi
+            else
+              if node -e '
+                const crypto = require("node:crypto");
+                const [attRaw, pubHex, repo, expTree, expCommit, expKeyId, allowExempt] = process.argv.slice(1);
+                const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+                function dropNull(v) {
+                  if (Array.isArray(v)) return v.map(dropNull);
+                  if (v !== null && typeof v === "object") {
+                    const out = {};
+                    for (const [k, val] of Object.entries(v)) {
+                      if (val !== null && val !== undefined) out[k] = dropNull(val);
+                    }
+                    return out;
+                  }
+                  return v;
+                }
+                function canon(v) {
+                  const n = dropNull(v);
+                  if (n === null || typeof n !== "object") return JSON.stringify(n);
+                  if (Array.isArray(n)) return "[" + n.map((i) => (i === null || i === undefined ? "null" : canon(i))).join(",") + "]";
+                  const keys = Object.keys(n).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+                  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canon(n[k])).join(",") + "}";
+                }
+                const env = JSON.parse(attRaw);
+                if (!env || env.algorithm !== "ed25519") process.exit(1);
+                const p = env.payload;
+                if (!p || p.schema !== "gitea-verify-attestation.v1") process.exit(1);
+                if (!p.key_id || env.key_id !== p.key_id) process.exit(1);
+                if (expKeyId && p.key_id !== expKeyId) process.exit(1);
+                if (p.repo !== repo) process.exit(1);
+                if (String(p.tree_sha || "").toLowerCase() !== expTree) process.exit(1);
+                if (expCommit && String(p.commit_sha || "").toLowerCase() !== expCommit) process.exit(1);
+                if (p.signoff !== "success") process.exit(1);
+                const reviewOk = p.review === "success" || (allowExempt === "1" && (p.review === "exempt" || p.review === "off"));
+                if (!reviewOk) process.exit(1);
+                const pub = crypto.createPublicKey({ key: Buffer.concat([SPKI_PREFIX, Buffer.from(pubHex, "hex")]), format: "der", type: "spki" });
+                const ok = crypto.verify(null, Buffer.from(canon(p), "utf8"), pub, Buffer.from(String(env.signature || ""), "hex"));
+                process.exit(ok ? 0 : 1);
+              ' "$att_json" "$pubkey" "$TARGET_REPOSITORY" "$head_tree_sha" "$exact_commit" "$key_id" "$([ -n "$allow_exempt_flag" ] && echo 1 || echo 0)"; then
+                echo "verify-source: Gitea Ed25519 attestation verified for commit ${cand_lc:0:12} (tree ${head_tree_sha:0:12}, key_id=${key_id})"
+                exit 0
+              fi
+            fi
+          done
+
+          echo "::error::verify-source: no valid Gitea Ed25519 attestation in refs/notes/gitea-verify for ${HEAD_SHA:0:12} (tree ${head_tree_sha:0:12})" >&2
+          exit 1
+
       - name: Attest verify-source (Gitea)
         env:
           TOKEN: ${{ github.token }}
@@ -67,7 +209,7 @@ jobs:
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$cfg"
           code=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' -X POST \
             --config "$cfg" -H 'Content-Type: application/json' \
-            -d '{"state":"success","context":"verify-source","description":"promotion source policy passed"}' \
+            -d '{"state":"success","context":"verify-source","description":"promotion source policy and Ed25519 attestation passed"}' \
             "$SERVER/api/v1/repos/$REPO/statuses/$SHA") || exit 1
           test "$code" = 201 || exit 1
 
@@ -85,11 +227,12 @@ jobs:
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$cfg"
           code=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' -X POST \
             --config "$cfg" -H 'Content-Type: application/json' \
-            -d '{"state":"failure","context":"verify-source","description":"promotion source policy failed"}' \
+            -d '{"state":"failure","context":"verify-source","description":"promotion source policy or attestation failed"}' \
             "$SERVER/api/v1/repos/$REPO/statuses/$SHA") || exit 1
           test "$code" = 201 || exit 1
 
   verify-integration-source:
+    if: ${{ !contains(fromJson('["staging","main"]'), github.base_ref) }}
     runs-on: [self-hosted, ci, ephemeral]
     steps:
       - name: Require a feature, fix, bot, or back-merge head
@@ -98,7 +241,7 @@ jobs:
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           case " $PROMOTION_TARGETS " in
-            *" $BASE_BRANCH "*) exit 0 ;;  # promotion target; verify-source judges
+            *" $BASE_BRANCH "*) exit 0 ;;
           esac
           case "$HEAD_BRANCH" in
             feature/*|fix/*|dependabot/*|renovate/*|staging) exit 0 ;;
@@ -108,7 +251,6 @@ jobs:
               ;;
           esac
 
-      # Name checks alone admit a feature branch cut from a promotion branch (issue #8).
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           fetch-depth: 0
@@ -119,48 +261,34 @@ jobs:
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SERVER_URL: ${{ github.server_url }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          CANON_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
           ORIGIN_TOKEN: ${{ github.token }}
         run: |
           case " $PROMOTION_TARGETS " in
-            *" $BASE_BRANCH "*) exit 0 ;;  # promotion target; verify-source judges
+            *" $BASE_BRANCH "*) exit 0 ;;
           esac
-          # The PR never supplies the code that judges it. Use the guard as it exists on the BASE
-          # branch; on first rollout (base predates it) fetch it from the canon release instead:
-          # the canon URL comes from the BASE's .ci/SOURCE (else the baked CANON_SOURCE), the
-          # release tag from the head's .ci/VERSION (strictly validated) — every canon release that ships the guard is trusted.
-          # No trusted copy, no pass.
           guard="$(mktemp "${RUNNER_TEMP:-/tmp}/ancestry-guard.XXXXXX")"
           if ! git show "origin/$BASE_BRANCH:.ci/bin/ancestry-guard" >"$guard" 2>/dev/null \
              && ! git show "origin/$BASE_BRANCH:ci/bin/ancestry-guard" >"$guard" 2>/dev/null; then
             src="$(git show "origin/$BASE_BRANCH:.ci/SOURCE" 2>/dev/null | sed -n 's/^source=//p' | head -1)"
             src="${src:-${CANON_SOURCE:-}}"
-            ver="$(tr -d '[:space:]' < .ci/VERSION 2>/dev/null || true)"
-            if [ -z "$ver" ] && [ -f .aidoc/harness.lock.json ]; then
-              ver="$(sed -n 's/.*"harness_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' .aidoc/harness.lock.json | head -1)"
+            ver="$(git show "origin/$BASE_BRANCH:.ci/VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [ -z "$ver" ]; then
+              ver="$(git show "origin/$BASE_BRANCH:.aidoc/harness.lock.json" 2>/dev/null | sed -n 's/.*"harness_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+            fi
+            if [ -z "$ver" ] && ! git cat-file -e "origin/$BASE_BRANCH:.ci/VERSION" 2>/dev/null; then
+              ver="$(tr -d '[:space:]' < .ci/VERSION 2>/dev/null || true)"
+              if [ -z "$ver" ] && [ -f .aidoc/harness.lock.json ]; then
+                ver="$(sed -n 's/.*"harness_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' .aidoc/harness.lock.json | head -1)"
+              fi
             fi
             if [ -z "$src" ] || ! printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
-              echo "::error::no trusted ancestry guard: origin/$BASE_BRANCH has no guard, no usable .ci/SOURCE and no CANON_SOURCE, or the head's .ci/VERSION is not a release version"
+              echo "::error::no trusted ancestry guard: origin/$BASE_BRANCH has no guard, no usable .ci/SOURCE and no CANON_SOURCE, or .ci/VERSION is not a release version"
               exit 2
             fi
             canon="$(mktemp -d)"
             if { git -C "$canon" init -q && git -C "$canon" fetch -q --depth 1 "$src" "refs/tags/v$ver" \
                  && git -C "$canon" show "FETCH_HEAD:ci/bin/ancestry-guard" >"$guard"; } 2>/dev/null; then
               echo "ancestry-guard: first rollout — using the canon release v$ver from $src"
-            elif [ -n "${CANON_TOKEN:-}" ] && [ -n "${SERVER_URL:-}" ] && [ -n "${REPO_OWNER:-}" ]; then
-              cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/curl-canon.XXXXXX")
-              trap 'rm -f "$cfg"' EXIT
-              chmod 0600 "$cfg"
-              printf 'header = "Authorization: token %s"\n' "$CANON_TOKEN" > "$cfg"
-              if curl -fsSL -m 30 --config "$cfg" \
-                   "${SERVER_URL%/}/api/v1/repos/${REPO_OWNER}/aiops-harness/raw/.ci/bin/ancestry-guard?ref=dev" >"$guard" 2>/dev/null \
-                 && [ -s "$guard" ]; then
-                echo "ancestry-guard: first rollout — loaded trusted guard from ${SERVER_URL%/}/${REPO_OWNER}/aiops-harness"
-              else
-                echo "::error::no trusted ancestry guard: cannot load ci/bin/ancestry-guard from $src at v$ver or embedded aiops-harness"
-                exit 2
-              fi
             else
               echo "::error::no trusted ancestry guard: cannot load ci/bin/ancestry-guard from $src at v$ver"
               exit 2

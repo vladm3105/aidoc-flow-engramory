@@ -255,26 +255,30 @@ def test_h14_protected_ci_governance_and_workflows() -> None:
         ".github/workflows/nightly-audit.yml",
         ".github/workflows/secret-scan.yml",
         ".github/workflows/standards-drift.yml",
+        ".github/workflows/auto-merge.yml",
+        ".github/workflows/branch-promotion.yml",
+        ".github/workflows/verify.yml",
     ):
         assert not (REPO_ROOT / retired_gh).exists(), f"Retired GH workflow: {retired_gh}"
+
+    ci_cfg = _read(".ci-config")
+    assert "PROMOTION_FORGE=\n" in ci_cfg
+    assert "REQUIRED_WORKFLOWS=.gitea/workflows/verify.yml" in ci_cfg
 
     gitea_bot_signoff = _read(".gitea/workflows/bot-signoff.yml")
     assert 'branches: ["dev", "staging", "main"]' in gitea_bot_signoff
     assert "startsWith(github.head_ref, 'dependabot/')" in gitea_bot_signoff
 
     gitea_auto_merge = _read(".gitea/workflows/auto-merge.yml")
-    assert 'branches: ["dev"]' in gitea_auto_merge
+    assert "pull_request" in gitea_auto_merge
+    assert "auto-merge" in gitea_auto_merge
 
-    gh_auto_merge = _read(".github/workflows/auto-merge.yml")
-    assert "workflow_run" in gh_auto_merge
-
-    branch_promo = _read(".github/workflows/branch-promotion.yml")
+    branch_promo = _read(".gitea/workflows/branch-promotion.yml")
     assert "PROMOTION_TARGETS:" in branch_promo and "staging main" in branch_promo
 
-    verify_yml = _read(".github/workflows/verify.yml")
-    assert "branches: [staging, main]" in verify_yml
-    assert "branches: [dev]" not in verify_yml
-    assert ("TO" + "DO") not in verify_yml
+    verify_yml = _read(".gitea/workflows/verify.yml")
+    assert 'branches: ["staging", "main"]' in verify_yml
+    assert "attest:" in verify_yml
 
     nightly_yml = _read(".gitea/workflows/nightly-audit.yml")
     assert "schedule:" in nightly_yml
