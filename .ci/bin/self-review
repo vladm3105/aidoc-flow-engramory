@@ -95,7 +95,7 @@ is_test_or_excluded() {
      [[ "$f" =~ (_test\.[a-zA-Z0-9]+$|^test_|\.test\.[a-zA-Z0-9]+$|\.spec\.[a-zA-Z0-9]+$) ]] || \
      [[ "$f" =~ \.md$ ]] || \
      [[ "$f" =~ (^|/)docs/ ]] || \
-     [[ "$f" =~ (^|/)(\.git|\.ci-out|\.ci-review)/ ]] || \
+     [[ "$f" =~ (^|/)(\.git|\.ci-out|\.ci-review|\.agents|\.aidoc|\.unified-test-suite)/ ]] || \
      [[ "$f" =~ (^|/)\.ci/ ]] || \
      [[ "$f" =~ (^|/)(self-review|ci/MANIFEST\.sha256)$ ]] || \
      [[ "$f" =~ (\.lock$|uv\.lock$|Cargo\.lock$|package-lock\.json$) ]]; then
@@ -264,10 +264,10 @@ run_llm() {
   mkdir -p "$out_dir"
   local self_review_file="$out_dir/self-review.md"
 
-  local llm_url="${LLM_URL:-}"
+  local llm_url="${LLM_URL:-https://litellm.int.aiops-flow.io/v1}"
   local llm_key="${LLM_API_KEY:-}"
-  if [[ -z "$llm_url" && -z "$llm_key" ]]; then
-    echo "self-review: LLM critique skipped (LLM_URL or LLM_API_KEY unset). Advisory only."
+  if [[ -z "$llm_key" ]] && [[ -z "${LLM_URL:-}" || ! "$llm_url" =~ ^https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$) ]]; then
+    echo "self-review: LLM critique skipped (LLM_API_KEY unset for non-loopback endpoint). Advisory only."
     return 0
   fi
 
@@ -348,16 +348,14 @@ run_llm() {
     [[ -n "$sec" ]] && secrets+=("$sec")
   done <<< "$jq_out"
 
-  local diff_redacted="$diff_raw"
   for sec in "${secrets[@]}"; do
     if [[ -n "$sec" ]]; then
-      local next_redacted
-      if ! next_redacted=$(jq -Rnr --arg t "$diff_redacted" --arg s "$sec" --arg m "[REDACTED]" '$t | split($s) | join($m)' 2>"$tmp_dir/jq.err"); then
+      if ! jq -Rjs --arg s "$sec" --arg m "[REDACTED]" 'split($s) | join($m)' "$tmp_chunk" >"$tmp_chunk.tmp" 2>"$tmp_dir/jq.err"; then
         echo "self-review: failed to redact secret from diff: $(cat "$tmp_dir/jq.err" 2>/dev/null)" >&2
         rm -rf "$tmp_dir"
         return 1
       fi
-      diff_redacted="$next_redacted"
+      mv "$tmp_chunk.tmp" "$tmp_chunk"
     fi
   done
 
@@ -367,7 +365,7 @@ You are an adversarial author-self-review critique assistant. Analyze the follow
 
 <diff>
 EOF
-  printf '%s\n' "$diff_redacted" >> "$prompt_file"
+  cat "$tmp_chunk" >> "$prompt_file"
   echo "</diff>" >> "$prompt_file"
 
   # Find reviewer binary / command
@@ -390,10 +388,12 @@ EOF
     return 1
   fi
 
+  local review_model="${REVIEW_MODEL:-$(ci_config REVIEW_MODEL tier-frontier)}"
+  [[ -n "$review_model" ]] || review_model="tier-frontier"
   echo "self-review: invoking reviewer ($reviewer_cmd)..."
   local llm_out="$tmp_dir/llm_out.md"
   local rc=0
-  ( CI_ROOT="$root" eval "$reviewer_cmd" < "$prompt_file" > "$llm_out" 2>"$tmp_dir/err.log" ) || rc=$?
+  ( CI_ROOT="$root" LLM_URL="$llm_url" REVIEW_MODEL="$review_model" eval "$reviewer_cmd" < "$prompt_file" > "$llm_out" 2>"$tmp_dir/err.log" ) || rc=$?
   if [[ $rc -ne 0 ]]; then
     echo "self-review: LLM critique failed (exit $rc): $(cat "$tmp_dir/err.log" 2>/dev/null)" >&2
     rm -rf "$tmp_dir"

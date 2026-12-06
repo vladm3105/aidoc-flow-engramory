@@ -1,24 +1,136 @@
 #!/usr/bin/env bash
-# aidoc-local-flow-ci verify-reuse <sha> — verify each tree once (PLAN-007 recommendation 1).
-# Prints a parent of <sha> whose tree is identical to <sha>'s and whose `verify` check-run
-# (GitHub Actions, this repository) concluded success; exit 0 = reuse that result, 1 = run in full.
-# Sound because the tree is the content, including .ci/ and the workflows: a dev->staging merge
-# commit has dev's tree, so staging->main (and the v* tag on main) re-verify nothing new. Any doubt
-# (no identical parent, API error, no success) means a full run.
-# Env (set by Actions): GITHUB_TOKEN (checks: read), GITHUB_REPOSITORY, GITHUB_API_URL.
+# aidoc-local-flow-ci verify-reuse <sha> — verify each tree once (PLAN-007 / ADR-06 / PLAN-065).
+# Prints an ancestor (up to 2 hops) of <sha> whose tree is identical to <sha>'s and whose
+# `verify` check succeeded on the active forge (Gitea commit status + Ed25519 note, or GitHub
+# Actions check-run in split-forge mode); exit 0 = reuse, 1 = run in full.
 set -uo pipefail
 sha=${1:?usage: verify-reuse <sha>}
 name=${VERIFY_CHECK_NAME:-verify}
-api=${GITHUB_API_URL:-https://api.github.com}
 repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}
 [[ -n ${GITHUB_TOKEN:-} ]] || exit 1
 tree=$(git rev-parse --verify -q "$sha^{tree}") || exit 1
-for parent in $(git rev-list --parents -n1 "$sha" | cut -d' ' -f2-); do
-  [[ $(git rev-parse --verify -q "$parent^{tree}") == "$tree" ]] || continue
+
+_trusted_tmp_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/verify-reuse-trust.XXXXXX") || exit 1
+trap 'rm -rf "$_trusted_tmp_dir"' EXIT
+
+_trusted_cfg=""
+_trusted_verifier=""
+if [[ -n ${BASE_REF:-} ]]; then
+  git rev-parse --verify -q "origin/$BASE_REF" >/dev/null 2>&1 || exit 1
+  if git show "origin/$BASE_REF:.ci-config" >"$_trusted_tmp_dir/.ci-config" 2>/dev/null; then
+    _trusted_cfg="$_trusted_tmp_dir/.ci-config"
+  fi
+  if git show "origin/$BASE_REF:.ci/bin/verify-gitea-attestation" >"$_trusted_tmp_dir/verify-gitea-attestation" 2>/dev/null \
+     && [[ -s $_trusted_tmp_dir/verify-gitea-attestation ]]; then
+    chmod 0700 "$_trusted_tmp_dir/verify-gitea-attestation"
+    _trusted_verifier="$_trusted_tmp_dir/verify-gitea-attestation"
+  fi
+else
+  [[ -f .ci-config ]] && _trusted_cfg=".ci-config"
+  [[ -x .ci/bin/verify-gitea-attestation ]] && _trusted_verifier=".ci/bin/verify-gitea-attestation"
+fi
+
+_read_trusted_cfg() {
+  local key=$1
+  [[ -n $_trusted_cfg && -f $_trusted_cfg ]] || return 0
+  sed -n "s/^[[:space:]]*${key}=//p" "$_trusted_cfg" 2>/dev/null | head -n1 | tr -d '\r"' | tr -d "'"
+}
+
+_check_gitea_parent() {
+  local parent=$1 server=${GITEA_SERVER_URL:-${GITHUB_SERVER_URL:-}} cfg out ok
+  server=${server%/}
+  [[ -n $server ]] || return 1
+  cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/verify-reuse-curl.XXXXXX") || return 1
+  chmod 0600 "$cfg"
+  printf 'header = "Authorization: token %s"\n' "$GITHUB_TOKEN" > "$cfg"
+  out=$(curl -fsS -m 30 --config "$cfg" \
+    "$server/api/v1/repos/$repo/commits/$parent/statuses?limit=50" 2>/dev/null) || { rm -f "$cfg"; return 1; }
+  rm -f "$cfg"
+  ok=$(jq -r --arg ctx "$name" '
+    (if type == "array" then . else (.statuses // []) end)
+    | sort_by(.id // 0) | map(select(.context == $ctx)) | last
+    | ((.status // .state // "") == "success")
+  ' <<<"$out" 2>/dev/null) || return 1
+  [[ $ok == true ]] || return 1
+
+  local cfg_pub cfg_kid promo_cfg vars_pub vars_kid eff_pub eff_kid
+  cfg_pub=$(_read_trusted_cfg VERIFY_ATTESTATION_PUBKEY | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  cfg_kid=$(_read_trusted_cfg VERIFY_ATTESTATION_KEY_ID | tr -d '[:space:]')
+  promo_cfg=$(_read_trusted_cfg PROMOTION_BRANCHES | tr -d '[:space:]')
+  vars_pub=$(printf '%s' "${VARS_PUBKEY:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  vars_kid=$(printf '%s' "${VARS_KEY_ID:-}" | tr -d '[:space:]')
+  if [[ -n $vars_pub && -n $cfg_pub && $vars_pub != "$cfg_pub" ]]; then
+    return 1
+  fi
+  eff_pub="${vars_pub:-$cfg_pub}"
+  eff_kid="${vars_kid:-$cfg_kid}"
+
+  if [[ -z $eff_pub ]]; then
+    [[ -n $promo_cfg ]] && return 1
+    return 0
+  fi
+
+  local ptree note_json verify_args=()
+  [[ -n $_trusted_verifier && -x $_trusted_verifier ]] || return 1
+  note_json=$(git notes --ref=refs/notes/gitea-verify show "$parent" 2>/dev/null) || return 1
+  ptree=$(git rev-parse --verify -q "$parent^{tree}") || return 1
+  verify_args=(
+    --verify --attestation - --pubkey-hex "$eff_pub"
+    --repo "$repo" --commit-sha "$parent" --tree-sha "$ptree"
+  )
+  [[ -n $eff_kid ]] && verify_args+=(--key-id "$eff_kid")
+  local rev_mode
+  rev_mode=$(_read_trusted_cfg REVIEW | tr -d '[:space:]')
+  [[ ${rev_mode:-off} != required ]] && verify_args+=(--allow-review-exempt)
+  printf '%s\n' "$note_json" | bash "$_trusted_verifier" "${verify_args[@]}" >/dev/null 2>&1 || return 1
+  return 0
+}
+
+_check_github_parent() {
+  local parent=$1 api=${GITHUB_API_URL:-https://api.github.com} ok
   ok=$(curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
         "$api/repos/$repo/commits/$parent/check-runs?check_name=$name&per_page=100" 2>/dev/null \
        | jq -r '[.check_runs[]? | select(.app.slug == "github-actions") | .conclusion] | any(. == "success")' 2>/dev/null) \
-    || continue
-  if [[ $ok == true ]]; then echo "$parent"; exit 0; fi
+    || return 1
+  [[ $ok == true ]]
+}
+
+use_gitea=0
+if [[ ${GITEA_ACTIONS:-} == true || -n ${GITEA_SERVER_URL:-} ]]; then
+  [[ ${GITHUB_SERVER_URL:-} != *github.com* ]] && use_gitea=1
+fi
+
+if [[ $use_gitea == 1 ]]; then
+  git fetch origin +refs/notes/gitea-verify:refs/notes/gitea-verify 2>/dev/null || true
+fi
+
+# Collect deduplicated candidate ancestors strictly bounded to 2 hops when tree == $tree.
+candidates=()
+hop1_parents=()
+for p1 in $(git rev-list --parents -n1 "$sha" | cut -s -d' ' -f2-); do
+  [[ -n $p1 && $p1 != "$sha" ]] || continue
+  [[ $(git rev-parse --verify -q "$p1^{tree}") == "$tree" ]] || continue
+  hop1_parents+=("$p1")
+  candidates+=("$p1")
+done
+
+for p1 in "${hop1_parents[@]}"; do
+  for p2 in $(git rev-list --parents -n1 "$p1" | cut -s -d' ' -f2-); do
+    [[ -n $p2 && $p2 != "$sha" && $p2 != "$p1" ]] || continue
+    [[ $(git rev-parse --verify -q "$p2^{tree}") == "$tree" ]] || continue
+    seen=0
+    for existing in "${candidates[@]}"; do
+      [[ $existing == "$p2" ]] && { seen=1; break; }
+    done
+    [[ $seen -eq 0 ]] && candidates+=("$p2")
+  done
+done
+
+for parent in "${candidates[@]}"; do
+  if [[ $use_gitea == 1 ]]; then
+    if _check_gitea_parent "$parent"; then echo "$parent"; exit 0; fi
+  else
+    if _check_github_parent "$parent"; then echo "$parent"; exit 0; fi
+  fi
 done
 exit 1

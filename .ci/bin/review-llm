@@ -2,19 +2,32 @@
 # aidoc-local-flow-ci default reviewer client: one OpenAI-compatible chat completion
 # (platform default: the platform-litellm-laya gateway; any LiteLLM/vLLM/Ollama /v1 works). Invoked by .ci/bin/review in a clean
 # environment: prompt on stdin, model text on stdout. No tools, no repo access.
-#   LLM_URL       base URL (…/v1) or full …/chat/completions URL
+#   LLM_URL       base URL (…/v1) or full …/chat/completions URL (default: https://litellm.int.aiops-flow.io/v1)
 #   LLM_API_KEY   Bearer [REDACTED] (optional for local servers)
 #   REVIEW_MODEL  model id (.ci-config)
+#   REVIEW_MAX_TOKENS  max completion tokens (default: 8192; 0 or empty omits max_tokens)
 # Transient failures (DNS/resolve/connect/timeout, HTTP 429/5xx) retry 3 times.
 set -euo pipefail
-: "${LLM_URL:?LLM_URL is not set — export it (or put it in the reviewer environment)}"
+LLM_URL="${LLM_URL:-https://litellm.int.aiops-flow.io/v1}"
 : "${REVIEW_MODEL:?REVIEW_MODEL is not set in .ci-config}"
+max_tokens="${REVIEW_MAX_TOKENS-8192}"
+if [[ -n $max_tokens && $max_tokens != "0" ]]; then
+  if [[ ! $max_tokens =~ ^[1-9][0-9]*$ ]]; then
+    echo "review-llm: REVIEW_MAX_TOKENS must be a positive integer or 0/empty (got: $max_tokens)" >&2
+    exit 1
+  fi
+fi
 command -v curl >/dev/null || { echo "review-llm: curl not installed" >&2; exit 1; }
 url=${LLM_URL%/}; [[ $url == */chat/completions ]] || url="$url/chat/completions"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cat >"$tmp/prompt"
-jq -n --arg m "$REVIEW_MODEL" --rawfile p "$tmp/prompt" \
-  '{model: $m, temperature: 0, messages: [{role: "user", content: $p}]}' >"$tmp/body.json"
+if [[ -n $max_tokens && $max_tokens != "0" ]]; then
+  jq -n --arg m "$REVIEW_MODEL" --arg mt "$max_tokens" --rawfile p "$tmp/prompt" \
+    '{model: $m, temperature: 0, max_tokens: ($mt | tonumber), messages: [{role: "user", content: $p}]}' >"$tmp/body.json"
+else
+  jq -n --arg m "$REVIEW_MODEL" --rawfile p "$tmp/prompt" \
+    '{model: $m, temperature: 0, messages: [{role: "user", content: $p}]}' >"$tmp/body.json"
+fi
 hdr=(-H "Content-Type: application/json")
 [[ -n ${LLM_API_KEY:-} ]] && hdr+=(-H "Authorization: Bearer $LLM_API_KEY")
 [[ -n ${TRACEPARENT:-} ]] && hdr+=(-H "traceparent: $TRACEPARENT")
@@ -38,7 +51,7 @@ if (( rc != 0 )); then
   if [[ $code == 401 ]]; then
     echo "review-llm: 401 from $url — the Bearer [REDACTED] was rejected. GitHub secrets are write-only: re-provision the secret, do not debug code." >&2; exit 1
   elif [[ $code == 403 ]]; then
-    echo "review-llm: 403 from $url — authenticated but forbidden (scope/quota). Do NOT re-provision; check the key's scope." >&2; exit 1
+    echo "review-llm: 403 from $url — authenticated but forbidden (scope/quota/policy): $(head -c 300 "$tmp/resp.json" 2>/dev/null). Do NOT re-provision; check the key's scope or gateway policy." >&2; exit 1
   elif [[ $url =~ ^https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$) ]]; then
     echo "review-llm: request to loopback $url failed (curl rc=$rc). If the reviewer runs in a container, localhost is the container, not your host — use host networking or a reachable address." >&2; exit 1
   fi
