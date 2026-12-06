@@ -3,24 +3,87 @@
 
 ci_root() { git rev-parse --show-toplevel 2>/dev/null; }
 
+# Discover sibling aiops-harness checkout via git-common-dir or parent-directory walk.
+_ci_discover_sibling_harness() {
+  local r="$1" probe="" common="" main_parent="" dir="" parent=""
+  [[ -z "$r" ]] && return 0
+  if [[ -d "$r/../aiops-harness/.ci/bin" ]]; then
+    echo "$r/../aiops-harness"
+    return 0
+  fi
+  common=$(git -C "$r" rev-parse --git-common-dir 2>/dev/null || true)
+  if [[ -n "$common" ]]; then
+    [[ "$common" != /* ]] && common="$r/$common"
+    main_parent=$(if cd "$common/../.." 2>/dev/null; then pwd; fi)
+    if [[ -n "$main_parent" && -d "$main_parent/aiops-harness/.ci/bin" ]]; then
+      echo "$main_parent/aiops-harness"
+      return 0
+    fi
+  fi
+  dir="$r"
+  while [[ -n "$dir" && "$dir" != "/" ]]; do
+    parent=$(dirname "$dir")
+    if [[ -d "$parent/aiops-harness/.ci/bin" ]]; then
+      probe="$parent/aiops-harness"
+      break
+    fi
+    [[ "$parent" == "$dir" ]] && break
+    dir="$parent"
+  done
+  [[ -n "$probe" ]] && echo "$probe"
+  return 0
+}
+
 # Resolve the shared read-only CI engine root while keeping $(ci_root) as the target worktree.
 # Supports instant fallback via AIOPS_THIN_SPOKE=0 (G-01, SRE-10).
 ci_harness_root() {
-  local r; r=$(ci_root)
-  if [[ "${AIOPS_THIN_SPOKE:-1}" == "0" && ( -d "$r/.ci/bin" || -d "$r/ci/bin" ) ]]; then
-    echo "$r"
+  local r raw="" nested_probe=""
+  r=$(ci_root)
+  if [[ "${AIOPS_HARNESS_FORCE_ROOT:-0}" == "1" && -n "${AIOPS_HARNESS_ROOT:-}" ]]; then
+    raw="${AIOPS_HARNESS_ROOT}"
+  elif [[ "${AIOPS_THIN_SPOKE:-1}" == "0" && ( -d "$r/.ci/bin" || -d "$r/ci/bin" ) ]]; then
+    raw="$r"
+  elif [[ -n "$r" && -f "$r/pyproject.toml" && -d "$r/aiops_harness" && ( -d "$r/.ci/bin" || -d "$r/ci/bin" ) ]]; then
+    # Self-hosted aiops-harness checkout/worktree: prefer the active worktree over
+    # any ambient AIOPS_HARNESS_ROOT (valid or stale) unless AIOPS_HARNESS_FORCE_ROOT=1.
+    raw="$r"
+  elif [[ -n "$r" && "$r" == */.worktrees/* ]]; then
+    # Nested .worktrees/* thin-spoke checkout: prefer workspace sibling aiops-harness
+    # over generic local .ci/bin or conflicting ambient AIOPS_HARNESS_ROOT.
+    nested_probe=$(_ci_discover_sibling_harness "$r")
+    if [[ -n "$nested_probe" ]]; then
+      raw="$nested_probe"
+    elif [[ -d "$r/.ci/bin" || -d "$r/ci/bin" ]]; then
+      raw="${AIOPS_HARNESS_ROOT:-${AIDOC_HARNESS_ROOT:-$r}}"
+    elif [[ -n "${AIOPS_HARNESS_ROOT:-}" && -d "${AIOPS_HARNESS_ROOT}/.ci/bin" ]]; then
+      raw="${AIOPS_HARNESS_ROOT}"
+    elif [[ -n "${AIDOC_HARNESS_ROOT:-}" && -d "${AIDOC_HARNESS_ROOT}/.ci/bin" ]]; then
+      raw="${AIDOC_HARNESS_ROOT}"
+    elif [[ -d "/opt/aidoc/aiops-harness/.ci/bin" ]]; then
+      raw="/opt/aidoc/aiops-harness"
+    else
+      raw="$r"
+    fi
   elif [[ -d "$r/.ci/bin" || -d "$r/ci/bin" ]]; then
-    echo "${AIOPS_HARNESS_ROOT:-${AIDOC_HARNESS_ROOT:-$r}}"
+    raw="${AIOPS_HARNESS_ROOT:-${AIDOC_HARNESS_ROOT:-$r}}"
   elif [[ -n "${AIOPS_HARNESS_ROOT:-}" && -d "${AIOPS_HARNESS_ROOT}/.ci/bin" ]]; then
-    echo "${AIOPS_HARNESS_ROOT}"
+    raw="${AIOPS_HARNESS_ROOT}"
   elif [[ -n "${AIDOC_HARNESS_ROOT:-}" && -d "${AIDOC_HARNESS_ROOT}/.ci/bin" ]]; then
-    echo "${AIDOC_HARNESS_ROOT}"
-  elif [[ -d "/opt/aidoc/aiops-harness/.ci/bin" ]]; then
-    echo "/opt/aidoc/aiops-harness"
-  elif [[ -n "$r" && -d "$r/../aiops-harness/.ci/bin" ]]; then
-    (cd "$r/../aiops-harness" && pwd)
+    raw="${AIDOC_HARNESS_ROOT}"
   else
-    echo "$r"
+    nested_probe=$(_ci_discover_sibling_harness "$r")
+    if [[ -n "$nested_probe" ]]; then
+      raw="$nested_probe"
+    elif [[ -d "/opt/aidoc/aiops-harness/.ci/bin" ]]; then
+      raw="/opt/aidoc/aiops-harness"
+    else
+      raw="$r"
+    fi
+  fi
+  if [[ -n "$raw" && "$raw" != /* && -d "$raw" ]]; then
+    (cd "$raw" 2>/dev/null && pwd) || echo "$raw"
+  else
+    echo "$raw"
   fi
 }
 
@@ -274,8 +337,9 @@ ci_enter_promotion_forge() {
   export GH_REPO
 }
 
-# Issue tracker forge (PLAN-007 G1): ISSUE_FORGE=github|gitea; default in split mode is the
-# promotion forge (GitHub keeps the issues), otherwise the active forge. ci_issue_forge prints it;
+# Issue tracker backend (PLAN-007 G1 + Paperclip cutover): ISSUE_FORGE=paperclip|github|gitea;
+# default when unset preserves split=github / single=$(ci_forge). Set paperclip to enforce
+# Paperclip-only tasks (pc-task-*) and disallow GitHub/Gitea issues. ci_issue_forge prints it;
 # ci_enter_issue_forge routes the current (sub)shell there.
 ci_issue_forge() {
   local f; f=$(ci_config ISSUE_FORGE "")
@@ -283,7 +347,8 @@ ci_issue_forge() {
   echo "$f"
 }
 ci_enter_issue_forge() {
-  [[ $(ci_issue_forge) == github ]] && ci_split_forge && { ci_enter_promotion_forge || return 1; }
+  local f; f=$(ci_issue_forge)
+  [[ $f == github ]] && ci_split_forge && { ci_enter_promotion_forge || return 1; }
   return 0
 }
 
@@ -478,13 +543,19 @@ forge_merge_auto() {
 # (Gitea 1.27 rejects MergeWhenChecksSucceed while checks run — pilot probe,
 # PLAN-006 Phase 4 — so Gitea merge-on-green polls to green, then calls this.)
 forge_merge_now() {
+  local keep=${3:-}
   if [[ $(ci_forge) == github ]]; then
     gh pr merge "$1" "--$2" >/dev/null
     return
   fi
-  local repo
+  local repo payload
   repo=$(forge_repo) || return 1
-  forge_api POST "repos/$repo/pulls/$1/merge" "$(jq -n --arg "do" "$2" '{Do:$do}')" >/dev/null
+  if [[ $keep == keep ]]; then
+    payload=$(jq -n --arg "do" "$2" '{Do:$do,delete_branch_after_merge:false}')
+  else
+    payload=$(jq -n --arg "do" "$2" '{Do:$do}')
+  fi
+  forge_api POST "repos/$repo/pulls/$1/merge" "$payload" >/dev/null
 }
 
 # Combined commit status for SHA: prints success|pending|failure|missing and
@@ -525,7 +596,7 @@ forge_check_status() {
   fi
   local repo
   repo=$(forge_repo) || { echo missing; return 1; }
-  out=$(forge_api GET "repos/$repo/commits/$1/statuses" 2>/dev/null) || { echo missing; return 1; }
+  out=$(forge_api GET "repos/$repo/commits/$1/statuses?limit=50" 2>/dev/null) || { echo missing; return 1; }
   jq -r --arg name "$2" 'sort_by(.id) | map(select(.context == $name)) | last | .status // "missing"
     | if . == "success" or . == "skipped" then "success" elif . == "failure" or . == "error" then "failure"
       elif . == "missing" then "missing" else "pending" end' <<<"$out" 2>/dev/null \
@@ -649,8 +720,303 @@ forge_pr_view() {
   }'
 }
 
-# Issue text for review requirements: "Issue #N: title\n\nbody".
+# Paperclip task identifier formats (PLAN-061 3-layer identity + legacy pc-task-*):
+#   - Legacy: pc-task-<id>
+#   - Typed short ID: tk-<8..32 lowercase hex>
+#   - Virtual-project human alias: AIOPS-<digits> or BLOCAL-<digits>
+ci_is_paperclip_issue() {
+  [[ ${1:-} =~ ^(pc-task-[A-Za-z0-9_-]+|tk-[0-9a-f]{8,32}|(AIOPS|BLOCAL)-[0-9]+)$ ]]
+}
+
+_paperclip_extract_trailer_id() {
+  local msg=$1 pattern=$2 match="" tok="" found=""
+  while IFS= read -r match; do
+    tok=$(printf '%s\n' "$match" | sed -E 's/^[^:]+:[[:space:]]*//')
+    if ci_is_paperclip_issue "$tok"; then
+      found=$tok
+    fi
+  done < <(printf '%s\n' "$msg" | grep -iEo "(^|[^[:alnum:]_])${pattern}:[[:space:]]*[^][:space:],;)]+" || true)
+  if [[ -n $found ]]; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+  return 1
+}
+
+# Extract the trailing Paperclip task ID from HEAD commit message, prioritizing Closes/Fixes over Refs.
+paperclip_task_id_from_head() {
+  local msg="" primary=""
+  msg=$(git log -1 --format=%B HEAD 2>/dev/null) || return 1
+  if primary=$(_paperclip_extract_trailer_id "$msg" '(Closes|Fixes)'); then
+    printf '%s\n' "$primary"
+    return 0
+  fi
+  _paperclip_extract_trailer_id "$msg" 'Refs' || true
+}
+
+_paperclip_cli_run() {
+  local env_file="${OPENBAO_ENV_FILE:-/dev/shm/paperclip-stage-operator.env}"
+  if [[ -z ${PAPERCLIP_BEARER_TOKEN:-} && -z ${PAPERCLIP_API_TOKEN:-} && -r $env_file ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$env_file"
+    set +a
+  fi
+  if command -v aiops-harness >/dev/null 2>&1; then
+    aiops-harness "$@"
+  elif command -v uv >/dev/null 2>&1 && uv run --no-sync aiops-harness --help >/dev/null 2>&1; then
+    uv run --no-sync aiops-harness "$@"
+  elif [[ -n ${AIOPS_HARNESS_ROOT:-} ]] && [[ -x ${AIOPS_HARNESS_ROOT}/.venv/bin/aiops-harness ]]; then
+    "${AIOPS_HARNESS_ROOT}/.venv/bin/aiops-harness" "$@"
+  else
+    return 1
+  fi
+}
+
+# Check whether a Paperclip task holds verified SoD approval for the given commit SHA.
+# Accepts human approvals across all tiers, and verified llm_judge approvals for yellow-tier tasks
+# unless require_human=1. Honors PAPERCLIP_APPROVAL_CMD for hermetic tests.
+paperclip_check_approval() {
+  ci_is_paperclip_issue "${1:-}" || return 1
+  local out="" target_env="${PAPERCLIP_ENV:-stage}" require_human="${3:-0}"
+  local -a extra_args=()
+  [[ $require_human == 1 ]] && extra_args+=(--require-human)
+  if [[ -n ${PAPERCLIP_APPROVAL_CMD:-} ]]; then
+    out=$(bash -c "$PAPERCLIP_APPROVAL_CMD \"\$1\" \"\$2\" \"\$3\"" _ "$1" "${2:-}" "$require_human") || return 1
+  else
+    out=$(_paperclip_cli_run paperclip check-approval "$1" --commit-sha "${2:-}" "${extra_args[@]}" --env "$target_env" --json 2>/dev/null) || return 1
+  fi
+  jq -e --argjson req_human "$require_human" '
+    .approved == true and (
+      ((.approver_type // "human") == "human")
+      or (
+        $req_human != 1
+        and .approver_type == "llm_judge"
+        and (.autonomy_tier // "yellow") == "yellow"
+        and (.verdict_sha256 // "") != ""
+        and (.escalated_to_human // false) == false
+      )
+    )
+  ' <<<"$out" >/dev/null || return 1
+  printf '%s\n' "$out"
+}
+
+_paperclip_is_generic_model_alias() {
+  local clean="${1:-}"
+  clean="${clean#"${clean%%[![:space:]]*}"}"
+  clean="${clean%"${clean##*[![:space:]]}"}"
+  clean="${clean,,}"
+  [[ -z $clean ]] && return 0
+  local base="${clean##*/}"
+  case $clean in
+    auto|default|tier-*) return 0 ;;
+  esac
+  case $base in
+    auto|default|tier-*) return 0 ;;
+  esac
+  return 1
+}
+
+_paperclip_filter_generator_models() {
+  local raw="${1:-}" out="" tok=""
+  [[ -n $raw ]] || return 1
+  local -a arr=()
+  IFS=',' read -r -a arr <<<"$raw"
+  for tok in "${arr[@]}"; do
+    tok="${tok#"${tok%%[![:space:]]*}"}"
+    tok="${tok%"${tok##*[![:space:]]}"}"
+    if [[ -n $tok ]] && ! _paperclip_is_generic_model_alias "$tok"; then
+      out="${out:+$out,}$tok"
+    fi
+  done
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+_paperclip_family_from_trailer() {
+  local lower="${1,,}"
+  if [[ $lower == *claude* ]]; then
+    printf 'claude\n'
+  elif [[ $lower == *gemini* ]]; then
+    printf 'gemini\n'
+  elif [[ $lower =~ (gpt-|chatgpt|codex|openai) ]]; then
+    printf 'openai\n'
+  elif [[ $lower == *deepseek* ]]; then
+    printf 'deepseek\n'
+  elif [[ $lower == *qwen* ]]; then
+    printf 'qwen\n'
+  elif [[ $lower =~ (mistral|mixtral|codestral) ]]; then
+    printf 'mistral\n'
+  elif [[ $lower == *llama* ]]; then
+    printf 'llama\n'
+  else
+    return 1
+  fi
+}
+
+# Resolve non-generic generator model(s) for Paperclip Judge SoD without spoofing multi-model hosts.
+paperclip_resolve_generator_models() {
+  local var="" val="" filtered=""
+  for var in PAPERCLIP_GENERATOR_MODEL AGENT_MODEL CLAUDE_MODEL ANTHROPIC_MODEL GEMINI_MODEL GOOGLE_MODEL CODEX_MODEL OPENAI_MODEL LLM_MODEL; do
+    val="${!var:-}"
+    if [[ -n $val ]] && filtered=$(_paperclip_filter_generator_models "$val"); then
+      printf '%s\n' "$filtered"
+      return 0
+    fi
+  done
+
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local head_msg="" line="" trailer_val="" fam="" out=""
+    head_msg=$(git log -1 --format=%B HEAD 2>/dev/null || true)
+    if [[ -n $head_msg ]]; then
+      while IFS= read -r line; do
+        if [[ ${line,,} =~ ^[[:space:]]*generator-model:[[:space:]]*(.+)$ ]]; then
+          trailer_val="${BASH_REMATCH[1]}"
+          if filtered=$(_paperclip_filter_generator_models "$trailer_val"); then
+            out="${out:+$out,}$filtered"
+          fi
+        fi
+      done <<<"$head_msg"
+      if [[ -n $out ]]; then
+        printf '%s\n' "$out"
+        return 0
+      fi
+      while IFS= read -r line; do
+        if [[ ${line,,} =~ ^[[:space:]]*co-authored-by:[[:space:]]*(.+)$ ]]; then
+          if fam=$(_paperclip_family_from_trailer "${BASH_REMATCH[1]}"); then
+            out="${out:+$out,}$fam"
+          fi
+        fi
+      done <<<"$head_msg"
+      if [[ -n $out ]]; then
+        printf '%s\n' "$out"
+        return 0
+      fi
+    fi
+  fi
+
+  if [[ ${CLAUDECODE:-} == "1" || -n ${CLAUDE_CODE_ENTRYPOINT:-} ]]; then
+    printf 'claude\n'
+    return 0
+  fi
+  if [[ ${GEMINI_CLI:-} == "1" || -n ${GEMINI_CLI_VERSION:-} ]]; then
+    printf 'gemini\n'
+    return 0
+  fi
+  if [[ -n ${CODEX_SANDBOX:-} || -n ${CODEX_CLI:-} || -n ${CODEX_THREAD_ID:-} ]]; then
+    printf 'openai\n'
+    return 0
+  fi
+  return 1
+}
+
+# Move a Paperclip task to BlockedOnApproval, automatically triggering Paperclip LLM-judge on
+# eligible yellow-tier tasks (unless require_human=1).
+paperclip_request_approval() {
+  ci_is_paperclip_issue "${1:-}" || return 1
+  local task_id=$1 reason=${2:-Approval required before autoship} commit_sha=${3:-} branch=${4:-}
+  local require_human=${5:-0} base_ref=${6:-} ci_passed_arg=${7:-} generator_models_arg=${8:-}
+  local summary_json=${9:-.ci-out/summary.json}
+  local target_env="${PAPERCLIP_ENV:-stage}"
+
+  local ci_passed_val="" ci_summary=""
+  local -a summary_warnings=()
+  if [[ -n $summary_json && -r $summary_json ]] && jq -e . "$summary_json" >/dev/null 2>&1; then
+    if jq -e --arg sha "$commit_sha" '
+      .status == "pass"
+      and ($sha == "" or (.git.sha // "") == "" or .git.sha == "none" or .git.sha == $sha)
+    ' "$summary_json" >/dev/null 2>&1 \
+       && [[ $ci_passed_arg != "false" && $ci_passed_arg != "0" ]]; then
+      ci_passed_val="true"
+    else
+      ci_passed_val="false"
+    fi
+    ci_summary=$(jq -r '
+      "CI " + (.label // "ci-full") + ": " + (.status // "unknown")
+      + " (pass=" + ((.counts.pass // 0) | tostring)
+      + ", fail=" + ((.counts.fail // 0) | tostring)
+      + ", warn=" + ((.counts.warn // 0) | tostring)
+      + ", cached=" + ((.counts.cached // 0) | tostring)
+      + ", sha=" + ((.git.sha // "")[0:12]) + ")"
+    ' "$summary_json" 2>/dev/null || true)
+    local _w=""
+    while IFS= read -r _w; do
+      [[ -n $_w ]] && summary_warnings+=("$_w")
+    done < <(jq -r '.warnings[]? // empty' "$summary_json" 2>/dev/null || true)
+  else
+    case $ci_passed_arg in
+      true|1) ci_passed_val="true" ;;
+      false|0) ci_passed_val="false" ;;
+      *) ci_passed_val="" ;;
+    esac
+  fi
+
+  local gen_models=""
+  if [[ -n $generator_models_arg ]]; then
+    gen_models=$(_paperclip_filter_generator_models "$generator_models_arg" || true)
+  else
+    gen_models=$(paperclip_resolve_generator_models || true)
+  fi
+
+  if [[ -n ${PAPERCLIP_REQUEST_APPROVAL_CMD:-} ]]; then
+    bash -c "$PAPERCLIP_REQUEST_APPROVAL_CMD \"\$1\" \"\$2\" \"\$3\" \"\$4\" \"\$5\" \"\$6\" \"\$7\" \"\$8\"" _ "$task_id" "$reason" "$commit_sha" "$branch" "$require_human" "$base_ref" "$ci_passed_val" "$gen_models"
+    return $?
+  fi
+
+  local -a args=(paperclip request-approval "$task_id" --reason "$reason" --commit-sha "$commit_sha" --branch "$branch" --env "$target_env" --json)
+  if [[ $ci_passed_val == "true" ]]; then
+    args+=(--ci-passed)
+  elif [[ $ci_passed_val == "false" ]]; then
+    args+=(--ci-failed)
+  fi
+  [[ -n $ci_summary ]] && args+=(--ci-summary "$ci_summary")
+  local _sw=""
+  for _sw in "${summary_warnings[@]}"; do
+    args+=(--warning "$_sw")
+  done
+  [[ $require_human == 1 ]] && args+=(--force-human)
+  if [[ -n $base_ref ]]; then
+    while IFS= read -r changed_file; do
+      [[ -n $changed_file ]] && args+=(--changed-path "$changed_file")
+    done < <(git diff --name-only "$base_ref...HEAD" 2>/dev/null || true)
+  fi
+  if [[ -n $gen_models ]]; then
+    local -a _gen_arr=()
+    IFS=',' read -r -a _gen_arr <<<"$gen_models"
+    local _gm=""
+    for _gm in "${_gen_arr[@]}"; do
+      _gm="${_gm#"${_gm%%[![:space:]]*}"}"
+      _gm="${_gm%"${_gm##*[![:space:]]}"}"
+      [[ -n $_gm ]] && args+=(--generator-model "$_gm")
+    done
+  fi
+  (_paperclip_cli_run "${args[@]}")
+}
+
+# Paperclip task text for review requirements: "Paperclip Task pc-task-N [State] (Priority): title\n\ndesc".
+paperclip_issue_text() {
+  ci_is_paperclip_issue "${1:-}" || return 1
+  if [[ -n ${PAPERCLIP_ISSUE_CMD:-} ]]; then
+    bash -c "$PAPERCLIP_ISSUE_CMD \"\$1\"" _ "$1"
+    return $?
+  fi
+  local out
+  if command -v aiops-harness >/dev/null 2>&1; then
+    out=$(aiops-harness paperclip get "$1" --json 2>/dev/null) || return 1
+  elif command -v uv >/dev/null 2>&1; then
+    out=$(uv run aiops-harness paperclip get "$1" --json 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  jq -er 'select((.task_id // "") != "" and (.status // "") != "ERROR") | "Paperclip Task \(.task_id) [\(.state // .status // "unknown")] (\(.priority // "P2")): \(.title // "")\n\n\(.fenced_description // .description // "")"' <<<"$out"
+}
+
+# Issue text for review requirements: Paperclip task or "Issue #N: title\n\nbody".
 forge_issue_text() {
+  if ci_is_paperclip_issue "${1:-}" || [[ $(ci_issue_forge) == paperclip ]]; then
+    paperclip_issue_text "$1"
+    return
+  fi
   if [[ $(ci_forge) == github ]]; then
     gh issue view "$1" --json number,title,body --jq '"Issue #\(.number): \(.title)\n\n\(.body)"' 2>/dev/null
     return

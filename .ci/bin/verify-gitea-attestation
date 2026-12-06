@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Pure Node.js v20+ Ed25519 + RFC 8785 JCS attestation signer/verifier wrapped in POSIX bash
+# so every entry point under .ci/bin/ satisfies shellcheck (#28) and runs inside
+# aidoc-gitea-runner:local (Node v24, no python3) as well as GitHub ubuntu-latest.
+set -euo pipefail
+
+command -v node >/dev/null 2>&1 || {
+  echo "verify-gitea-attestation: node binary is required" >&2
+  exit 127
+}
+
+read -r -d '' JS <<'NODE_EOF' || true
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+
+const SCHEMA = 'gitea-verify-attestation.v1';
+const ALGORITHM = 'ed25519';
+const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const HEX128 = /^[0-9a-f]{128}$/;
+
+function dropNull(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => dropNull(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== null && v !== undefined) {
+        out[k] = dropNull(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalize(value) {
+  const norm = dropNull(value);
+  if (norm === null || typeof norm !== 'object') {
+    return JSON.stringify(norm);
+  }
+  if (Array.isArray(norm)) {
+    return '[' + norm.map((item) => (item === null || item === undefined ? 'null' : canonicalize(item))).join(',') + ']';
+  }
+  const keys = Object.keys(norm).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(norm[k])).join(',') + '}';
+}
+
+function parseArgs(argv) {
+  const flags = {};
+  let mode = '';
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--sign' || arg === '--verify') {
+      mode = arg.slice(2);
+      continue;
+    }
+    if (arg === '--allow-review-exempt') {
+      flags['allow-review-exempt'] = true;
+      continue;
+    }
+    if (!arg.startsWith('--')) {
+      throw new Error(`unexpected argument: ${arg}`);
+    }
+    const val = argv[++i];
+    if (val === undefined) {
+      throw new Error(`missing value for ${arg}`);
+    }
+    flags[arg.slice(2)] = val;
+  }
+  if (!mode) {
+    throw new Error('must specify --sign or --verify');
+  }
+  return { mode, flags };
+}
+
+function signCmd(flags) {
+  const privEnv = flags['private-key-env'] || 'VERIFY_ATTESTATION_PRIVATE_KEY';
+  const privHex = (process.env[privEnv] || '').trim().toLowerCase();
+  if (!HEX64.test(privHex)) {
+    throw new Error(`env var ${privEnv} must contain a 64-char hex Ed25519 seed`);
+  }
+  const repo = (flags.repo || '').trim();
+  const commitSha = (flags['commit-sha'] || '').trim().toLowerCase();
+  const treeSha = (flags['tree-sha'] || '').trim().toLowerCase();
+  const signoff = (flags.signoff || 'success').trim();
+  const review = (flags.review || 'success').trim();
+  const keyId = (flags['key-id'] || 'aiops-gitea-verify-v1').trim();
+  const verifiedAt = (flags['verified-at'] || new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')).trim();
+
+  if (!repo || !repo.includes('/')) throw new Error(`invalid --repo: ${repo}`);
+  if (!HEX40.test(commitSha)) throw new Error(`invalid --commit-sha: ${commitSha}`);
+  if (!HEX40.test(treeSha)) throw new Error(`invalid --tree-sha: ${treeSha}`);
+  if (!keyId) throw new Error('--key-id must be non-empty');
+
+  const payload = {
+    schema: SCHEMA,
+    repo,
+    commit_sha: commitSha,
+    tree_sha: treeSha,
+    signoff,
+    review,
+    verified_at: verifiedAt,
+    key_id: keyId,
+  };
+  const keyObj = crypto.createPrivateKey({
+    key: Buffer.concat([PKCS8_PREFIX, Buffer.from(privHex, 'hex')]),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const sigHex = crypto.sign(null, Buffer.from(canonicalize(payload), 'utf8'), keyObj).toString('hex');
+  process.stdout.write(JSON.stringify({ payload, algorithm: ALGORITHM, key_id: keyId, signature: sigHex }) + '\n');
+}
+
+function verifyCmd(flags) {
+  const attPath = flags.attestation;
+  if (!attPath) throw new Error('--attestation is required');
+  const raw = attPath === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(attPath, 'utf8');
+  const env = JSON.parse(raw);
+
+  const pubHex = (flags['pubkey-hex'] || (flags['pubkey-file'] ? fs.readFileSync(flags['pubkey-file'], 'utf8') : '')).trim().toLowerCase();
+  if (!HEX64.test(pubHex)) throw new Error('invalid --pubkey-hex (expected 64 hex chars)');
+
+  const expectedRepo = (flags.repo || '').trim();
+  if (!expectedRepo) throw new Error('--repo is required');
+  const hasOwn = (k) => Object.prototype.hasOwnProperty.call(flags, k);
+  const expectedCommit = hasOwn('commit-sha') ? String(flags['commit-sha']).trim().toLowerCase() : null;
+  if (expectedCommit !== null && !HEX40.test(expectedCommit)) {
+    throw new Error(`invalid --commit-sha: ${flags['commit-sha']}`);
+  }
+  const expectedTree = hasOwn('tree-sha') ? String(flags['tree-sha']).trim().toLowerCase() : null;
+  if (expectedTree !== null && !HEX40.test(expectedTree)) {
+    throw new Error(`invalid --tree-sha: ${flags['tree-sha']}`);
+  }
+  const expectedKeyId = hasOwn('key-id') ? String(flags['key-id']).trim() : null;
+  if (expectedKeyId !== null && !expectedKeyId) {
+    throw new Error('--key-id must not be empty');
+  }
+
+  if (!env || typeof env !== 'object') throw new Error('attestation must be a JSON object');
+  if (env.algorithm !== ALGORITHM) throw new Error(`unsupported algorithm: ${env.algorithm}`);
+  const sigHex = String(env.signature || '').trim().toLowerCase();
+  if (!HEX128.test(sigHex)) throw new Error('invalid Ed25519 signature format');
+
+  const payload = env.payload;
+  if (!payload || typeof payload !== 'object') throw new Error('missing attestation payload');
+  if (payload.schema !== SCHEMA) throw new Error(`unexpected schema: ${payload.schema}`);
+  if (!payload.key_id || env.key_id !== payload.key_id) throw new Error('key_id mismatch');
+  if (expectedKeyId && payload.key_id !== expectedKeyId) throw new Error(`unexpected key_id: ${payload.key_id}`);
+  if (payload.repo !== expectedRepo) throw new Error(`repo mismatch: ${payload.repo} !== ${expectedRepo}`);
+
+  const commitSha = String(payload.commit_sha || '').toLowerCase();
+  const treeSha = String(payload.tree_sha || '').toLowerCase();
+  if (!HEX40.test(commitSha) || !HEX40.test(treeSha)) throw new Error('invalid commit_sha/tree_sha in payload');
+  if (expectedCommit !== null && commitSha !== expectedCommit) throw new Error(`commit_sha mismatch: ${commitSha} !== ${expectedCommit}`);
+  if (expectedTree !== null && treeSha !== expectedTree) throw new Error(`tree_sha mismatch: ${treeSha} !== ${expectedTree}`);
+  const allowReviewExempt = Boolean(flags['allow-review-exempt']);
+  if (payload.signoff !== 'success') throw new Error(`signoff gate not satisfied: ${payload.signoff}`);
+  if (payload.review !== 'success' && !(allowReviewExempt && payload.review === 'exempt')) {
+    throw new Error(`review gate not satisfied: ${payload.review}`);
+  }
+
+  const pubKey = crypto.createPublicKey({
+    key: Buffer.concat([SPKI_PREFIX, Buffer.from(pubHex, 'hex')]),
+    format: 'der',
+    type: 'spki',
+  });
+  const ok = crypto.verify(null, Buffer.from(canonicalize(payload), 'utf8'), pubKey, Buffer.from(sigHex, 'hex'));
+  if (!ok) throw new Error('Ed25519 signature verification failed');
+  process.stdout.write('verify-gitea-attestation: ok\n');
+}
+
+try {
+  const { mode, flags } = parseArgs(process.argv.slice(2));
+  if (mode === 'sign') signCmd(flags);
+  else if (mode === 'verify') verifyCmd(flags);
+  else throw new Error(`unknown mode: ${mode}`);
+} catch (err) {
+  process.stderr.write(`verify-gitea-attestation: ${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+}
+NODE_EOF
+
+exec node -e "$JS" -- "verify-gitea-attestation" "$@"

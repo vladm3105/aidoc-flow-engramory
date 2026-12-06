@@ -104,8 +104,8 @@ interfaces:
       errors: ["AuthzError", "GovernedWriteRejected", "StoreUnavailable"]
     - name: "memory_promote"
       type: "async function"
-      signature: "async def memory_promote(ctx, *, memory_id, target_scope, evidence_ref, target_domain_id=None, target_project_id=None, specializations=None) -> dict[str, Any]"
-      description: "Governed ADR-07 scope promotion (agent->project->domain->space) with source visibility, dedup, and provenance."
+      signature: "async def memory_promote(ctx, *, memory_id, target_scope, evidence_ref, target_domain_id=None, target_project_id=None, specializations=None, judge_verdict_sha256=None, approver_type=None, verdict_sha256=None, judge_attestation=None) -> dict[str, Any]"
+      description: "Governed ADR-07 scope promotion (agent->project->domain->space) with source visibility, Judge/Steward cross-agent SoD (judge_verdict_sha256 + approver_type), dedup, and provenance."
       errors: ["AuthzError", "GovernedWriteRejected", "ValidationError", "KeyError", "StoreUnavailable"]
     - name: "graph_neighbors"
       type: "async function"
@@ -213,6 +213,9 @@ data_models:
         - { name: "tenant_id", type: "str", required: true, description: "Tenant scope" }
         - { name: "scopes", type: "frozenset[str]", required: true, description: "Granted scopes (agent|project|domain|space) per @adr: ADR-07" }
         - { name: "domain_id", type: "str | None", required: false, description: "Department/domain focus" }
+        - { name: "agent_role", type: "str | None", required: false, description: "Functional role (persona, judge, steward, etc.)" }
+        - { name: "roles", type: "frozenset[str]", required: false, description: "Verified OIDC/config role grants" }
+        - { name: "persona_instance_id", type: "str | None", required: false, description: "Isolated Virtual Persona copy instance identifier" }
     - name: "AuthzDecision"
       type: "dataclass"
       fields:

@@ -67,7 +67,7 @@ interfaces:
     - { name: "memory feedback", maps_to: "AccessSurface.memory_feedback", notes: "--retrieval-id, --outcome (useful|not_useful|harmful); JSON result {ok}" }
     - { name: "memory forget", maps_to: "AccessSurface.memory_forget", notes: "--memory-id, --reason (audited); JSON result {ok}" }
     - { name: "memory distill", maps_to: "workers.distillation.reflect (OPS COMMAND)", notes: "Interim reflect pass (--brain-variant, --distiller-model, --rag-params-json); JSON result {created, brain_variant}. Replaced in body by the SPEC-04 engine; command survives." }
-    - { name: "memory promote", maps_to: "AccessSurface.memory_promote", notes: "--memory-id, --target-scope (project|domain|space), --evidence-ref, --domain-id, --project-id, --specialization; governed promotion up ADR-07 scope ladder" }
+    - { name: "memory promote", maps_to: "AccessSurface.memory_promote", notes: "--memory-id, --target-scope (project|domain|space), --evidence-ref, --domain-id, --project-id, --specialization, --judge-verdict-sha256, --approver-type; governed promotion up ADR-07 scope ladder with Judge SoD" }
     - { name: "memory ingest-event", maps_to: "AccessSurface.memory_ingest_event", notes: "--event-json or --event-file; validates ExperienceEvent and persists L1 episode" }
     - { name: "memory learning-health", maps_to: "AccessSurface.memory_learning_health", notes: "--project-id, --limit; computes repeat_findings_rate, calibration_delta, and mean_effectiveness_score" }
     - { name: "profile get", maps_to: "AccessSurface.agent_profile_get", notes: "Caller's own L3 profile; default profile on fresh store; JSON result {agent_id, display_name, standing_preferences}" }

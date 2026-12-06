@@ -25,14 +25,23 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import hmac
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from engramory.access.authz import ActorContext, AuthzDecision, TargetScope, authorize
+from engramory.access.authz import (
+    PERSONA_ROLES,
+    VALID_APPROVER_TYPES,
+    ActorContext,
+    AuthzDecision,
+    TargetScope,
+    authorize,
+)
 from engramory.core.models import (
     AgentProfile,
     Episode,
@@ -69,8 +78,23 @@ _RESERVED_EPISODE_METADATA_KEYS: frozenset[str] = frozenset(
         "producer",
         "origin",
         "agent_type",
+        "agent_role",
+        "persona_instance_id",
         "calibration_delta",
         "_verified_space_scope",
+    }
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_APPROVED_JUDGE_VERDICTS = frozenset({"approve", "approved", "pass", "passed"})
+_PAPERCLIP_VERDICT_KEYS = frozenset(
+    {
+        "task_id",
+        "commit_sha",
+        "verdict",
+        "confidence",
+        "judge_model",
+        "rubric_hash",
+        "rationale",
     }
 )
 
@@ -125,6 +149,59 @@ def _compute_passport_sha256(payload: Mapping[str, Any]) -> str:
     canonical = {k: payload.get(k) for k in _PASSPORT_CANONICAL_KEYS if k in payload}
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _normalize_verdict_sha256(raw: str | None) -> str | None:
+    """Normalize and validate a 64-hex SHA-256 judge verdict digest."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValidationError("judge_verdict_sha256 must be a 64-char hex SHA-256 string")
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[7:].strip()
+    if not cleaned:
+        return None
+    if not _SHA256_HEX_RE.fullmatch(cleaned) or cleaned == ("0" * 64):
+        raise GovernedWriteRejected(
+            "memory_promote: invalid judge_verdict_sha256 (expected non-zero 64-hex SHA-256)"
+        )
+    return cleaned
+
+
+def _compute_judge_verdict_sha256(attestation: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 over a Judge verdict attestation envelope."""
+    plain = thaw_mapping(attestation)
+    if set(plain.keys()) == _PAPERCLIP_VERDICT_KEYS:
+        plain = {
+            **plain,
+            "confidence": round(float(plain["confidence"]), 6),
+        }
+    encoded = json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _model_family(model_name: Any) -> str:
+    if not isinstance(model_name, str):
+        return ""
+    cleaned = model_name.strip().lower()
+    if not cleaned:
+        return ""
+    if "/" in cleaned:
+        cleaned = cleaned.split("/", 1)[0]
+    for fam in ("anthropic", "claude", "openai", "gpt", "google", "gemini", "meta", "llama"):
+        if fam in cleaned:
+            if fam in ("anthropic", "claude"):
+                return "anthropic"
+            if fam in ("openai", "gpt"):
+                return "openai"
+            if fam in ("google", "gemini"):
+                return "google"
+            if fam in ("meta", "llama"):
+                return "meta"
+    return cleaned.split("-", 1)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +662,10 @@ class AccessSurface:
         merged_meta["scope"] = scope
         if scope == "space":
             merged_meta["_verified_space_scope"] = True
+        if ctx.is_persona:
+            merged_meta["agent_role"] = ctx.agent_role or "persona"
+            if ctx.persona_instance_id:
+                merged_meta["persona_instance_id"] = ctx.persona_instance_id
         if specializations is not None:
             specs_clean = list(
                 dict.fromkeys(str(s).strip() for s in specializations if str(s).strip())
@@ -813,6 +894,80 @@ class AccessSurface:
             include_stats=include_stats,
         )
 
+    async def _validate_judge_attestation(
+        self,
+        ctx: ActorContext,
+        *,
+        memory_id: str,
+        target_scope: str,
+        source_agent_id: str | None,
+        approver_type: str,
+        verdict_sha256: str,
+        attestation: Mapping[str, Any] | None,
+    ) -> None:
+        """Verify optional Judge verdict attestation envelope bindings and canonical SHA-256."""
+        if attestation is None:
+            return
+        if not isinstance(attestation, Mapping):
+            await self.audit_denial(ctx, "memory_promote", "invalid_judge_attestation")
+            raise ValidationError("judge_attestation must be a mapping")
+        att_mem = attestation.get("memory_id")
+        if att_mem is not None and str(att_mem).strip() != memory_id:
+            await self.audit_denial(ctx, "memory_promote", "verdict_memory_id_mismatch")
+            raise GovernedWriteRejected("memory_promote: judge_attestation memory_id mismatch")
+        att_scope = attestation.get("target_scope")
+        if att_scope is not None and str(att_scope).strip() != target_scope:
+            await self.audit_denial(ctx, "memory_promote", "verdict_target_scope_mismatch")
+            raise GovernedWriteRejected("memory_promote: judge_attestation target_scope mismatch")
+        att_src_agent = attestation.get("source_agent_id")
+        if (
+            att_src_agent is not None
+            and source_agent_id is not None
+            and str(att_src_agent).strip() != source_agent_id
+        ):
+            await self.audit_denial(ctx, "memory_promote", "verdict_source_agent_mismatch")
+            raise GovernedWriteRejected(
+                "memory_promote: judge_attestation source_agent_id mismatch"
+            )
+        att_judge_agent = attestation.get("judge_agent_id")
+        if att_judge_agent is not None:
+            judge_id = str(att_judge_agent).strip()
+            if judge_id != ctx.agent_id or (source_agent_id and judge_id == source_agent_id):
+                await self.audit_denial(ctx, "memory_promote", "verdict_judge_agent_sod_mismatch")
+                raise GovernedWriteRejected(
+                    "memory_promote: judge_attestation judge_agent_id SoD mismatch"
+                )
+        att_approver = attestation.get("approver_type")
+        if att_approver is not None and str(att_approver).strip().lower() != approver_type:
+            await self.audit_denial(ctx, "memory_promote", "verdict_approver_type_mismatch")
+            raise GovernedWriteRejected("memory_promote: judge_attestation approver_type mismatch")
+        att_verdict = attestation.get("verdict")
+        if (
+            att_verdict is not None
+            and str(att_verdict).strip().lower() not in _APPROVED_JUDGE_VERDICTS
+        ):
+            await self.audit_denial(ctx, "memory_promote", f"verdict_not_approved:{att_verdict}")
+            raise GovernedWriteRejected(
+                f"memory_promote: judge_attestation verdict not approved: {att_verdict!r}"
+            )
+        gen_fam = _model_family(
+            attestation.get("generator_model_family") or attestation.get("generator_model")
+        )
+        judge_fam = _model_family(
+            attestation.get("judge_model_family") or attestation.get("judge_model")
+        )
+        if gen_fam and judge_fam and gen_fam == judge_fam:
+            await self.audit_denial(ctx, "memory_promote", "verdict_same_model_family_sod")
+            raise GovernedWriteRejected(
+                "memory_promote: SoD requires cross-family judge_model != generator_model"
+            )
+        computed = _compute_judge_verdict_sha256(attestation)
+        if not hmac.compare_digest(computed, verdict_sha256):
+            await self.audit_denial(ctx, "memory_promote", "verdict_sha256_mismatch")
+            raise GovernedWriteRejected(
+                "memory_promote: judge_verdict_sha256 integrity check failed"
+            )
+
     async def memory_promote(
         self,
         ctx: ActorContext,
@@ -823,10 +978,14 @@ class AccessSurface:
         target_domain_id: str | None = None,
         target_project_id: str | None = None,
         specializations: Sequence[str] | None = None,
+        judge_verdict_sha256: str | None = None,
+        approver_type: str | None = None,
+        verdict_sha256: str | None = None,
+        judge_attestation: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Governed promotion of a validated L2 memory up the ADR-07 scope ladder
-        (agent -> project -> domain -> space) with strict source visibility and
-        cross-instance deduplication."""
+        (agent -> project -> domain -> space) with strict source visibility,
+        Judge/Steward cross-agent SoD, verdict_sha256 validation, and dedup."""
         from engramory.core.models import Memory
 
         if target_scope not in {"project", "domain", "space"}:
@@ -836,24 +995,63 @@ class AccessSurface:
         await self._decide(
             ctx, "memory_promote", TargetScope(tenant_id=ctx.tenant_id, scope=target_scope)
         )
-        if not evidence_ref:
-            await self._repo.record_audit(
-                tenant_id=ctx.tenant_id,
-                agent_id=ctx.agent_id,
-                project_id=ctx.project_id,
-                action="memory_promote",
-                allowed=False,
-                reason="missing_evidence_ref",
-            )
+        if not evidence_ref or not str(evidence_ref).strip():
+            await self.audit_denial(ctx, "memory_promote", "missing_evidence_ref")
             raise GovernedWriteRejected("memory_promote requires evidence_ref")
 
+        eff_approver_type: str | None = None
+        if approver_type is not None:
+            eff_approver_type = str(approver_type).strip().lower()
+            if eff_approver_type not in VALID_APPROVER_TYPES:
+                await self.audit_denial(
+                    ctx, "memory_promote", f"invalid_approver_type:{eff_approver_type}"
+                )
+                raise GovernedWriteRejected(
+                    f"memory_promote: invalid approver_type {approver_type!r}; "
+                    f"expected one of {sorted(VALID_APPROVER_TYPES)}"
+                )
+
+        try:
+            norm_judge_sha = _normalize_verdict_sha256(judge_verdict_sha256)
+            norm_alias_sha = _normalize_verdict_sha256(verdict_sha256)
+        except (GovernedWriteRejected, ValidationError) as exc:
+            await self.audit_denial(ctx, "memory_promote", "invalid_verdict_sha256")
+            if isinstance(exc, ValidationError):
+                raise
+            raise
+        if norm_judge_sha and norm_alias_sha and norm_judge_sha != norm_alias_sha:
+            await self.audit_denial(ctx, "memory_promote", "conflicting_verdict_sha256")
+            raise ValidationError("Conflicting judge_verdict_sha256 and verdict_sha256")
+        eff_verdict_sha256 = norm_judge_sha or norm_alias_sha
+
         source = await self._repo.get_memory(memory_id, tenant_id=ctx.tenant_id)
-        source_visible = (
-            source.status == "active"
-            and source.valid_to is None
-            and source.scope in ctx.scopes
-            and (
-                (source.scope == "agent" and source.agent_id == ctx.agent_id)
+        if (
+            source.status != "active"
+            or source.valid_to is not None
+            or source.scope not in ctx.scopes
+        ):
+            await self.audit_denial(ctx, "memory_promote", "out_of_scope")
+            raise AuthzError("memory_promote: out_of_scope")
+
+        is_cross_agent = source.agent_id != ctx.agent_id
+        if not is_cross_agent:
+            if (
+                eff_approver_type is not None
+                or eff_verdict_sha256 is not None
+                or judge_attestation is not None
+                or ctx.is_judge_or_steward
+            ):
+                await self.audit_denial(ctx, "memory_promote", "sod_same_agent_judge_rejected")
+                raise GovernedWriteRejected(
+                    "memory_promote: SoD violation — judge/steward cannot attest or "
+                    "promote own memory"
+                )
+            src_role = str(source.provenance.get("agent_role") or "").strip().lower()
+            if source.provenance.get("persona_instance_id") or src_role in PERSONA_ROLES:
+                await self.audit_denial(ctx, "memory_promote", "persona_self_promotion_rejected")
+                raise AuthzError("memory_promote: out_of_scope (persona cannot self-promote)")
+            scope_visible = (
+                source.scope == "agent"
                 or (
                     source.scope == "project"
                     and source.project_id is not None
@@ -866,17 +1064,84 @@ class AccessSurface:
                 )
                 or source.scope == "space"
             )
-        )
-        if not source_visible:
-            await self._repo.record_audit(
-                tenant_id=ctx.tenant_id,
-                agent_id=ctx.agent_id,
-                project_id=ctx.project_id,
-                action="memory_promote",
-                allowed=False,
-                reason="out_of_scope",
-            )
-            raise AuthzError("memory_promote: out_of_scope")
+            if not scope_visible:
+                await self.audit_denial(ctx, "memory_promote", "out_of_scope")
+                raise AuthzError("memory_promote: out_of_scope")
+        else:
+            if source.agent_id is None:
+                scope_visible = (
+                    (
+                        source.scope == "project"
+                        and source.project_id is not None
+                        and source.project_id == ctx.project_id
+                    )
+                    or (
+                        source.scope == "domain"
+                        and source.domain_id is not None
+                        and source.domain_id == ctx.domain_id
+                    )
+                    or source.scope == "space"
+                )
+                if not scope_visible:
+                    await self.audit_denial(ctx, "memory_promote", "out_of_scope")
+                    raise AuthzError("memory_promote: out_of_scope")
+                if (
+                    eff_verdict_sha256 is not None
+                    or eff_approver_type is not None
+                    or judge_attestation is not None
+                ):
+                    if not eff_approver_type or not eff_verdict_sha256:
+                        await self.audit_denial(
+                            ctx, "memory_promote", "incomplete_judge_attestation"
+                        )
+                        raise GovernedWriteRejected(
+                            "memory_promote: approver_type and judge_verdict_sha256 "
+                            "must both be provided"
+                        )
+                    await self._validate_judge_attestation(
+                        ctx,
+                        memory_id=memory_id,
+                        target_scope=target_scope,
+                        source_agent_id=source.agent_id,
+                        approver_type=eff_approver_type,
+                        verdict_sha256=eff_verdict_sha256,
+                        attestation=judge_attestation,
+                    )
+            else:
+                if not ctx.is_judge_or_steward:
+                    await self.audit_denial(ctx, "memory_promote", "out_of_scope")
+                    raise AuthzError("memory_promote: out_of_scope")
+                if "space" not in ctx.scopes:
+                    if source.project_id is not None and source.project_id != ctx.project_id:
+                        await self.audit_denial(ctx, "memory_promote", "out_of_scope")
+                        raise AuthzError("memory_promote: out_of_scope")
+                    if (
+                        ctx.domain_id is not None
+                        and source.domain_id is not None
+                        and source.domain_id != ctx.domain_id
+                    ):
+                        await self.audit_denial(ctx, "memory_promote", "out_of_scope")
+                        raise AuthzError("memory_promote: out_of_scope")
+                if eff_approver_type is None:
+                    await self.audit_denial(ctx, "memory_promote", "missing_approver_type")
+                    raise GovernedWriteRejected(
+                        "memory_promote: cross-agent promotion requires approver_type "
+                        "('llm_judge', 'human', or 'steward')"
+                    )
+                if eff_verdict_sha256 is None:
+                    await self.audit_denial(ctx, "memory_promote", "missing_verdict_sha256")
+                    raise GovernedWriteRejected(
+                        "memory_promote: cross-agent promotion requires judge_verdict_sha256"
+                    )
+                await self._validate_judge_attestation(
+                    ctx,
+                    memory_id=memory_id,
+                    target_scope=target_scope,
+                    source_agent_id=source.agent_id,
+                    approver_type=eff_approver_type,
+                    verdict_sha256=eff_verdict_sha256,
+                    attestation=judge_attestation,
+                )
 
         if _LADDER.index(target_scope) < _LADDER.index(source.scope):
             raise ValidationError(
@@ -885,40 +1150,34 @@ class AccessSurface:
 
         if "space" not in ctx.scopes:
             if target_project_id is not None and target_project_id != ctx.project_id:
-                await self._repo.record_audit(
-                    tenant_id=ctx.tenant_id,
-                    agent_id=ctx.agent_id,
-                    project_id=ctx.project_id,
-                    action="memory_promote",
-                    allowed=False,
-                    reason="out_of_scope",
-                )
+                await self.audit_denial(ctx, "memory_promote", "out_of_scope")
                 raise AuthzError("memory_promote: out_of_scope")
             if (
                 ctx.domain_id is not None
                 and target_domain_id is not None
                 and target_domain_id != ctx.domain_id
             ):
-                await self._repo.record_audit(
-                    tenant_id=ctx.tenant_id,
-                    agent_id=ctx.agent_id,
-                    project_id=ctx.project_id,
-                    action="memory_promote",
-                    allowed=False,
-                    reason="out_of_scope",
-                )
+                await self.audit_denial(ctx, "memory_promote", "out_of_scope")
                 raise AuthzError("memory_promote: out_of_scope")
 
-        eff_project_id = (
-            (target_project_id or ctx.project_id or source.project_id)
-            if target_scope == "project"
-            else None
-        )
-        eff_domain_id = (
-            (target_domain_id or ctx.domain_id or source.domain_id)
-            if target_scope == "domain"
-            else None
-        )
+        if target_scope == "project":
+            eff_project_id = (
+                target_project_id
+                or (source.project_id if is_cross_agent else None)
+                or ctx.project_id
+                or source.project_id
+            )
+        else:
+            eff_project_id = None
+        if target_scope == "domain":
+            eff_domain_id = (
+                target_domain_id
+                or (source.domain_id if is_cross_agent else None)
+                or ctx.domain_id
+                or source.domain_id
+            )
+        else:
+            eff_domain_id = None
         if target_scope == "project" and not eff_project_id:
             raise ValidationError("memory_promote to scope='project' requires a project_id")
         if target_scope == "domain" and not eff_domain_id:
@@ -935,7 +1194,7 @@ class AccessSurface:
             brain_variant=src_variant,
         )
         if existing is not None and existing.id is not None:
-            return {
+            replay_res: dict[str, Any] = {
                 "promoted_memory_id": existing.id,
                 "source_memory_id": memory_id,
                 "target_scope": target_scope,
@@ -943,6 +1202,11 @@ class AccessSurface:
                 "project_id": eff_project_id,
                 "idempotent_replay": True,
             }
+            if eff_approver_type is not None:
+                replay_res["approver_type"] = eff_approver_type
+            if eff_verdict_sha256 is not None:
+                replay_res["judge_verdict_sha256"] = eff_verdict_sha256
+            return replay_res
 
         try:
             vetted_summary = inspect_memory_write(
@@ -973,10 +1237,17 @@ class AccessSurface:
             {
                 "promoted_from_memory_id": memory_id,
                 "promoted_from_scope": source.scope,
+                "promoted_from_agent_id": source.agent_id,
                 "promoted_by_agent_id": ctx.agent_id,
                 "evidence_ref": evidence_ref,
             }
         )
+        if eff_approver_type is not None:
+            new_prov["approver_type"] = eff_approver_type
+        if eff_verdict_sha256 is not None:
+            new_prov["judge_verdict_sha256"] = eff_verdict_sha256
+        if is_cross_agent and source.agent_id is not None:
+            new_prov["cross_agent_sod_verified"] = True
         src_specs_raw = source.provenance.get("specializations")
         src_specs = (
             [str(s).strip() for s in src_specs_raw if str(s).strip()]
@@ -1033,7 +1304,7 @@ class AccessSurface:
             embedding=vec,
             copy_embedding_from_id=memory_id if vec is None else None,
         )
-        return {
+        result: dict[str, Any] = {
             "promoted_memory_id": promoted_id,
             "source_memory_id": memory_id,
             "target_scope": target_scope,
@@ -1041,6 +1312,13 @@ class AccessSurface:
             "project_id": eff_project_id,
             "idempotent_replay": False,
         }
+        if eff_approver_type is not None:
+            result["approver_type"] = eff_approver_type
+        if eff_verdict_sha256 is not None:
+            result["judge_verdict_sha256"] = eff_verdict_sha256
+        if is_cross_agent and source.agent_id is not None:
+            result["cross_agent_sod_verified"] = True
+        return result
 
     async def agent_brain_export(
         self,

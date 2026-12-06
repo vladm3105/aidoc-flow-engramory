@@ -21,7 +21,11 @@ import jwt
 from jwt import PyJWKClient
 from jwt.exceptions import PyJWKClientError
 
-from engramory.access.authz import ActorContext
+from engramory.access.authz import (
+    EXPLICIT_JUDGE_STEWARD_ROLES,
+    PERSONA_ROLES,
+    ActorContext,
+)
 from engramory.core.models import SCOPES, _frozen_mapping, thaw_mapping
 
 logger = logging.getLogger(__name__)
@@ -97,14 +101,29 @@ class TokenClaims:
     def agent_role(self) -> str | None:
         """2-Axis Axis 1 functional swarm agent role (coder, pm, triage, sec-scanner, etc.)."""
         role = self.raw_claims.get("agent_role")
-        if role:
-            return str(role).strip()
+        if role is not None:
+            if not isinstance(role, str):
+                raise AuthenticationError("Malformed JWT 'agent_role' claim: expected string")
+            cleaned = role.strip()
+            if cleaned:
+                return cleaned
         for g in self.groups:
             if g.startswith("role:"):
                 return g.split(":", 1)[1].strip()
             if g.startswith("agent-"):
                 return g.split("-", 1)[1].strip()
         return None
+
+    @property
+    def persona_instance_id(self) -> str | None:
+        """Isolated Virtual Persona copy instance identifier (when running as a Persona)."""
+        val = self.raw_claims.get("persona_instance_id")
+        if val is None:
+            return None
+        if not isinstance(val, str):
+            raise AuthenticationError("Malformed JWT 'persona_instance_id' claim: expected string")
+        cleaned = val.strip()
+        return cleaned or None
 
     @property
     def agent_id(self) -> str | None:
@@ -305,14 +324,57 @@ def claims_to_actor_context(claims: TokenClaims) -> ActorContext:
                     break
 
     # Evaluate role-authorized scopes (no domain auto-grant; strict bool is_superuser)
+    agent_role = claims.agent_role
+    persona_instance_id = claims.persona_instance_id
+    roles = frozenset(r.strip().lower() for r in claims.groups if r.strip())
+    norm_agent_role = (agent_role or "").strip().lower()
+    is_persona = bool(
+        persona_instance_id or norm_agent_role in PERSONA_ROLES or (roles & PERSONA_ROLES)
+    )
+    is_judge = bool(
+        norm_agent_role in EXPLICIT_JUDGE_STEWARD_ROLES or (roles & EXPLICIT_JUDGE_STEWARD_ROLES)
+    )
+    if is_persona and is_judge:
+        raise AuthenticationError(
+            "Conflicting persona and judge/steward roles in token claims (SoD violation)"
+        )
+
     max_scopes: set[str] = {"agent", "project"}
-    roles = set(claims.groups)
-    if "domain-admin" in roles:
-        max_scopes.add("domain")
-    if any(r in roles for r in ("platform-admin", "superuser")) or (
-        claims.raw_claims.get("is_superuser") is True
-    ):
-        max_scopes.update({"domain", "space"})
+    if not is_persona:
+        if (
+            "domain-admin" in roles
+            or norm_agent_role in {"domain-steward", "domain-judge"}
+            or (roles & {"domain-steward", "domain-judge"})
+        ):
+            max_scopes.add("domain")
+        if (
+            any(
+                r in roles
+                for r in (
+                    "platform-admin",
+                    "superuser",
+                    "judge",
+                    "llm_judge",
+                    "llm-judge",
+                    "steward",
+                    "platform-steward",
+                    "platform-judge",
+                )
+            )
+            or norm_agent_role
+            in {
+                "judge",
+                "llm_judge",
+                "llm-judge",
+                "steward",
+                "platform-steward",
+                "platform-judge",
+                "platform-admin",
+                "superuser",
+            }
+            or (claims.raw_claims.get("is_superuser") is True)
+        ):
+            max_scopes.update({"domain", "space"})
 
     if "memory_scopes" in claims.raw_claims:
         custom_scopes = claims.raw_claims["memory_scopes"]
@@ -336,6 +398,9 @@ def claims_to_actor_context(claims: TokenClaims) -> ActorContext:
         project_id=project_id,
         scopes=valid_scopes,
         domain_id=domain_id,
+        agent_role=agent_role,
+        roles=roles,
+        persona_instance_id=persona_instance_id,
     )
 
 
