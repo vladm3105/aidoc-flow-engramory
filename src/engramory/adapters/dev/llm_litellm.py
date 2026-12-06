@@ -160,7 +160,10 @@ class LiteLLMAdapter:
         temperature: float = 0.0,
     ) -> str:
         """Return the assistant completion for a list of role/content messages."""
-        chosen_model = self._default_chat_model if model == "chat" else model
+        model_clean = (model or "").strip()
+        chosen_model = (
+            self._default_chat_model if model_clean in {"chat", "default", ""} else model_clean
+        )
         payload = {
             "model": chosen_model,
             "messages": list(messages),

@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +27,41 @@ INTERIM_EMBEDDING_MODEL = "none/interim-reflect"
 DEFAULT_EMBED_MODEL = "text-embedding-3-small"
 EXPECTED_EMBED_DIMS = 1536
 _EMBED_MAX_ATTEMPTS = 3
+_DISTILLER_TAG = "reflect-v1"
+_CODE_FENCE_OPEN_RE = re.compile(r"^```(?:json)?\s*", re.IGNORECASE)
+_CODE_FENCE_CLOSE_RE = re.compile(r"\s*```\s*$")
+_FALLBACK_COUNTERS: dict[str, int] = {"llm_chat_fallbacks": 0}
+
+
+def resolve_distiller_model(
+    distiller_model: str | None = None,
+    brain_cfg: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve the configured Infiro/LiteLLM distiller model name dynamically."""
+    cfg_model = str((brain_cfg or {}).get("distiller_model") or "").strip()
+    env_distiller = os.getenv("ENGRAMORY_DISTILLER_MODEL", "").strip()
+    env_chat = os.getenv("ENGRAMORY_CHAT_MODEL", "").strip()
+    explicit = (distiller_model or "").strip()
+    return explicit or cfg_model or env_distiller or env_chat or "chat"
+
+
+def _strip_json_code_fence(raw: str) -> str:
+    """Remove optional ```json ... ``` Markdown wrappers around JSON output."""
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = _CODE_FENCE_OPEN_RE.sub("", cleaned, count=1)
+        cleaned = _CODE_FENCE_CLOSE_RE.sub("", cleaned, count=1)
+    return cleaned.strip()
+
+
+def _extract_valid_type_hint(ep: Episode) -> str | None:
+    """Return a validated lowercase type_hint from episode metadata, or None."""
+    raw_hint = (ep.metadata or {}).get("type_hint")
+    if isinstance(raw_hint, str):
+        normalized = raw_hint.strip().lower()
+        if normalized in MEMORY_TYPES:
+            return normalized
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,17 +84,26 @@ async def _synthesize_with_llm(
     """Invoke llm.chat() to distill batch summaries/types, or {} on mock/invalid output."""
     chat_fn = getattr(llm, "chat", None)
     if chat_fn is None:
+        logger.debug("Optional llm.chat() absent on LLM adapter; falling back to verbatim episodes")
         return {}
-    prompt_items = [
-        {"episode_id": ep.id or str(idx), "kind": ep.kind, "content": ep.content_raw[:2000]}
-        for idx, ep in enumerate(batch)
-    ]
+    prompt_items: list[dict[str, Any]] = []
+    for idx, ep in enumerate(batch):
+        item: dict[str, Any] = {
+            "episode_id": ep.id or str(idx),
+            "kind": ep.kind,
+            "content": ep.content_raw[:2000],
+        }
+        if (th := _extract_valid_type_hint(ep)) is not None:
+            item["type_hint"] = th
+        prompt_items.append(item)
     messages = [
         {
             "role": "system",
             "content": (
                 "Distill each agent experience episode into JSON array items with keys "
-                "'episode_id', 'summary', and 'type' (episodic|semantic|procedural)."
+                "'episode_id', 'summary', and 'type' (episodic|semantic|procedural). "
+                "When 'type_hint' is supplied, treat it as a non-authoritative suggestion and "
+                "override it if content clearly belongs to another memory type."
             ),
         },
         {"role": "user", "content": json.dumps(prompt_items, ensure_ascii=False)},
@@ -65,13 +111,33 @@ async def _synthesize_with_llm(
     try:
         raw = await chat_fn(messages=messages, model=distiller_model)
     except Exception as exc:  # noqa: BLE001  # reason: graceful fallback to verbatim episode distillation when chat fails
-        logger.debug("Optional llm.chat() distillation skipped (%s)", exc)
+        _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        logger.warning(
+            "LLM distillation chat() failed (model=%s, fallback_count=%d): %s",
+            distiller_model,
+            _FALLBACK_COUNTERS["llm_chat_fallbacks"],
+            exc,
+        )
         return {}
     if not isinstance(raw, str) or not raw.strip():
+        _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        logger.warning(
+            "LLM distillation chat() returned empty/non-str (model=%s, fallback_count=%d)",
+            distiller_model,
+            _FALLBACK_COUNTERS["llm_chat_fallbacks"],
+        )
         return {}
+    cleaned = _strip_json_code_fence(raw)
     try:
-        parsed = json.loads(raw)
-    except ValueError:
+        parsed = json.loads(cleaned)
+    except ValueError as exc:
+        _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        logger.warning(
+            "LLM distillation chat() returned invalid JSON (model=%s, fallback_count=%d): %s",
+            distiller_model,
+            _FALLBACK_COUNTERS["llm_chat_fallbacks"],
+            exc,
+        )
         return {}
     items = (
         parsed
@@ -81,6 +147,12 @@ async def _synthesize_with_llm(
         else None
     )
     if not isinstance(items, list):
+        _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        logger.warning(
+            "LLM distillation JSON missing list or 'items' key (model=%s, fallback_count=%d)",
+            distiller_model,
+            _FALLBACK_COUNTERS["llm_chat_fallbacks"],
+        )
         return {}
     distilled: dict[str, dict[str, Any]] = {}
     for entry in items:
@@ -187,9 +259,9 @@ async def reflect(
     eff_variant = (
         brain_variant or str(brain_cfg.get("active_brain_variant") or "")
     ).strip() or "default"
-    eff_distiller = (
-        distiller_model or str(brain_cfg.get("distiller_model") or "")
-    ).strip() or "reflect-v1"
+    eff_distiller_model = resolve_distiller_model(
+        distiller_model=distiller_model, brain_cfg=brain_cfg
+    )
     eff_rag_params: dict[str, Any] = (
         dict(rag_params)
         if rag_params is not None
@@ -218,7 +290,7 @@ async def reflect(
     for i in range(0, len(episodes), batch_size):
         batch = episodes[i : i + batch_size]
         synth_map = (
-            await _synthesize_with_llm(llm, batch, distiller_model=eff_distiller)
+            await _synthesize_with_llm(llm, batch, distiller_model=eff_distiller_model)
             if llm is not None
             else {}
         )
@@ -227,8 +299,9 @@ async def reflect(
             if ep.id is None:
                 raise RuntimeError("hydrated episode missing id")
             synth = synth_map.get(ep.id) or synth_map.get(str(idx))
+            fallback_type = _extract_valid_type_hint(ep) or "episodic"
             distilled_summary = ep.content_raw
-            distilled_type = "episodic"
+            distilled_type = fallback_type
             if synth is not None:
                 try:
                     distilled_summary = inspect_memory_write(
@@ -240,7 +313,7 @@ async def reflect(
                     distilled_type = str(synth["type"])
                 except MemoryPoisoningError:
                     distilled_summary = ep.content_raw
-                    distilled_type = "episodic"
+                    distilled_type = fallback_type
             batch_drafts.append((ep, distilled_summary, distilled_type))
 
         texts = [summary_text for _, summary_text, _ in batch_drafts]
@@ -297,7 +370,8 @@ async def reflect(
             )
             prov = _build_episode_provenance(
                 episode,
-                distiller=eff_distiller,
+                distiller=_DISTILLER_TAG,
+                distiller_model=eff_distiller_model,
                 brain_variant=ep_variant,
                 embedding_model=emb_model,
                 rag_params=eff_rag_params,
@@ -323,7 +397,13 @@ async def reflect(
             memory_id = await repo.upsert_memory(
                 memory, embedding=vec_candidate if has_vector else None
             )
-            if has_vector and vector is not None and vec_candidate is not None:
+            # repo.upsert_memory() already persists embedding in canonical Postgres memories;
+            # skip redundant vector.upsert() when vector is the Postgres canonical projection.
+            is_pg_vector = (
+                getattr(vector, "shares_canonical_memories_table", False) is True
+                or type(vector).__name__ == "PgVectorAdapter"
+            )
+            if has_vector and vector is not None and vec_candidate is not None and not is_pg_vector:
                 await vector.upsert(
                     id=memory_id,
                     embedding=vec_candidate,
@@ -356,6 +436,7 @@ def _build_episode_provenance(
     episode: Episode,
     *,
     distiller: str,
+    distiller_model: str | None = None,
     brain_variant: str = "default",
     embedding_model: str = INTERIM_EMBEDDING_MODEL,
     rag_params: Mapping[str, Any] | None = None,
@@ -364,13 +445,14 @@ def _build_episode_provenance(
 ) -> dict[str, Any]:
     """Build distilled Memory.provenance preserving OriginProvenance, W3C trace_id,
     multi-model brain_metadata, agent_type, and specializations."""
+    resolved_model = (distiller_model or "").strip() or resolve_distiller_model()
     prov: dict[str, Any] = {
         "episode_id": episode.id,
         "distiller": distiller,
         "brain_variant": brain_variant,
         "brain_metadata": {
             "brain_variant": brain_variant,
-            "distiller_model": distiller,
+            "distiller_model": resolved_model,
             "embedding_model": embedding_model,
             "rag_params": dict(rag_params or {}),
         },

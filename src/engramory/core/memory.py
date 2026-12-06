@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import fields
 from typing import Any
 
-from engramory.core.models import Episode, ValidationError, thaw_value
+from engramory.core.models import Episode, Memory, ValidationError, thaw_value
 from engramory.core.poisoning_guard import inspect_memory_write
 from engramory.core.repository import Repository
 from engramory.ports import LLMPort, VectorPort
@@ -77,6 +77,7 @@ class MemoryCore:
         domain_id: str | None = None,
         tenant_id: str | None = None,
         scope: str = "agent",
+        memory_types: Sequence[str] | None = None,
         k: int = 8,
         include_advisory: bool = False,
         token_budget: int | None = None,
@@ -104,16 +105,19 @@ class MemoryCore:
             except Exception:  # noqa: S110, BLE001  # reason: lexical search remains functional when embedder is unavailable
                 query_vec = None
 
-        rows = await self._repo.get_memories(
-            tenant_id=tid,
-            agent_id=agent_id,
-            project_id=project_id,
-            domain_id=domain_id,
-            k=k,
-            query=query,
-            query_vec=query_vec,
-            scopes=allowed_scopes,
-        )
+        repo_kwargs: dict[str, Any] = {
+            "tenant_id": tid,
+            "agent_id": agent_id,
+            "project_id": project_id,
+            "domain_id": domain_id,
+            "k": k,
+            "query": query,
+            "query_vec": query_vec,
+            "scopes": allowed_scopes,
+        }
+        if memory_types is not None:
+            repo_kwargs["memory_types"] = memory_types
+        rows = await self._repo.get_memories(**repo_kwargs)
         out: list[dict[str, Any]] = []
         used_tokens = 0
         for mem in rows:
@@ -196,12 +200,18 @@ class MemoryCore:
         agent_id: str | None = None,
     ) -> None:
         """Soft-retire a memory preserving provenance."""
-        del superseded_by
         tid = (tenant_id or self._default_tenant_id).strip()
+        retire_kwargs: dict[str, Any] = {
+            "tenant_id": tid,
+            "caller_agent_id": agent_id,
+        }
+        if superseded_by is not None:
+            retire_kwargs["superseded_by"] = superseded_by
+        if reason:
+            retire_kwargs["reason"] = reason
         await self._repo.retire_memory(
             memory_id,
-            tenant_id=tid,
-            caller_agent_id=agent_id,
+            **retire_kwargs,
         )
         if reason:
             await self._repo.record_audit(
@@ -212,6 +222,27 @@ class MemoryCore:
                 allowed=True,
                 reason=f"{memory_id}: {reason}",
             )
+
+    async def supersede(
+        self,
+        *,
+        old_memory_id: str,
+        new_memory: Memory,
+        reason: str | None = None,
+        embedding: Sequence[float] | None = None,
+        tenant_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> str:
+        """Atomically supersede ``old_memory_id`` with ``new_memory``."""
+        tid = (tenant_id or self._default_tenant_id).strip()
+        return await self._repo.supersede_memory(
+            old_memory_id,
+            new_memory,
+            tenant_id=tid,
+            embedding=embedding,
+            reason=reason,
+            caller_agent_id=agent_id,
+        )
 
     async def get_profile(
         self,

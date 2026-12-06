@@ -44,6 +44,9 @@ _SURFACE_CALLERS: dict[str, Callable[[AccessSurface, Path], Awaitable[object]]] 
     "memory_add": lambda s, _p: s.memory_add(_CTX, content="anything", kind="note"),
     "memory_feedback": lambda s, _p: s.memory_feedback(_CTX, "ret-1", "useful"),
     "memory_forget": lambda s, _p: s.memory_forget(_CTX, "mem-1", reason="obsolete"),
+    "memory_supersede": lambda s, _p: s.memory_supersede(
+        _CTX, old_memory_id="mem-1", summary="updated summary", reason="correction"
+    ),
     "agent_profile_get": lambda s, _p: s.agent_profile_get(_CTX),
     "agent_profile_upsert": lambda s, _p: s.agent_profile_upsert(_CTX, display_name="Agent A"),
     "agent_roster_list": lambda s, _p: s.agent_roster_list(_CTX),

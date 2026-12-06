@@ -24,6 +24,7 @@ def test_migrations_exist_and_ordered() -> None:
         "0011_wave_p0_isolation_and_rls.sql",
         "0012_wave_p1_cas_projects_and_dedup.sql",
         "0013_wave_p3_indexes_and_hygiene.sql",
+        "0014_episode_index_and_usage_stats.sql",
     ]
 
 
@@ -204,3 +205,26 @@ def test_migration_0013_wave_p3_indexes_and_hygiene() -> None:
     assert "DROP CONSTRAINT IF EXISTS fk_kb_sections_blob" in down_sql
     assert "DROP FUNCTION IF EXISTS set_kb_blobs_updated_at()" in down_sql
     assert "ALTER TABLE memories ALTER COLUMN embedding_model SET NOT NULL" in down_sql
+
+
+def test_migration_0014_episode_index_and_usage_stats() -> None:
+    """0014 adds episode/variant indexes, memory_usage_stats, and distillation_leases."""
+    sql = (MIGRATIONS / "0014_episode_index_and_usage_stats.sql").read_text()
+    down_sql = (MIGRATIONS / "down" / "0014_episode_index_and_usage_stats.sql").read_text()
+    assert "BEGIN;" in sql and "SET LOCAL lock_timeout = '5s';" in sql and "COMMIT;" in sql
+    assert "BEGIN;" in down_sql and "SET LOCAL lock_timeout = '5s';" in down_sql
+    assert "idx_memories_tenant_agent_episode_id" in sql
+    assert "uq_memories_episode_variant" in sql
+    assert "CREATE TABLE IF NOT EXISTS public.memory_usage_stats" in sql
+    assert "CREATE TABLE IF NOT EXISTS public.distillation_leases" in sql
+    assert "INSERT INTO public.memory_usage_stats" in sql
+    assert sql.index("INSERT INTO public.memory_usage_stats") < sql.index(
+        "ALTER TABLE public.%I FORCE ROW LEVEL SECURITY"
+    )
+    assert "p_' || tbl || '_tenant_isolation" in sql
+    assert "p_' || tbl || '_worker_sweep" in sql
+    assert "engramory_app" in sql and "engramory_worker" in sql
+    assert "DROP TABLE IF EXISTS public.distillation_leases;" in down_sql
+    assert "DROP TABLE IF EXISTS public.memory_usage_stats;" in down_sql
+    assert "DROP INDEX IF EXISTS uq_memories_episode_variant;" in down_sql
+    assert "DROP INDEX IF EXISTS idx_memories_tenant_agent_episode_id;" in down_sql

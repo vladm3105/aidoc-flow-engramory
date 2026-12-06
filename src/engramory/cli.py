@@ -44,7 +44,7 @@ from engramory.adapters.factory import (
     require_dev_profile,
 )
 from engramory.core.kb_graph import ingest_sdd_knowledge_graph
-from engramory.core.models import ValidationError, thaw_mapping
+from engramory.core.models import MEMORY_TYPES, ValidationError, thaw_mapping
 from engramory.core.repository import Repository, StoreUnavailable
 from engramory.workers.distillation import reflect
 from engramory.workers.graph_projection import reproject_all
@@ -314,6 +314,8 @@ def _cmd_memory_add(args: argparse.Namespace) -> int:
             extra_add_kwargs["specializations"] = list(args.specialization)
         if getattr(args, "brain_variant", None):
             extra_add_kwargs["brain_variant"] = args.brain_variant
+        if getattr(args, "type_hint", None):
+            extra_add_kwargs["type_hint"] = args.type_hint
         episode_id = await surface.memory_add(
             ctx, content=args.content, kind=args.kind, **extra_add_kwargs
         )
@@ -335,6 +337,8 @@ def _cmd_memory_search(args: argparse.Namespace) -> int:
             extra_kwargs["brain_variant"] = args.brain_variant
         if getattr(args, "specialization", None):
             extra_kwargs["specialization"] = args.specialization
+        if getattr(args, "memory_type", None):
+            extra_kwargs["memory_types"] = list(args.memory_type)
         hits = await surface.memory_search(
             ctx, args.query, scope=args.scope, k=args.k, **extra_kwargs
         )
@@ -344,6 +348,9 @@ def _cmd_memory_search(args: argparse.Namespace) -> int:
                     "memory_id": h.memory_id,
                     "summary": h.summary,
                     "score": h.score,
+                    "memory_type": getattr(h, "memory_type", "episodic"),
+                    "relevance_score": getattr(h, "relevance_score", h.score),
+                    "confidence": getattr(h, "confidence", 0.5),
                     "retrieval_id": h.retrieval_id,
                     "token_count": h.token_count,
                     **(
@@ -363,7 +370,9 @@ def _cmd_memory_search(args: argparse.Namespace) -> int:
         hits = payload["hits"]
         if not hits:
             return "no hits"
-        return "\n".join(f"{h['memory_id']}  {h['summary']}" for h in hits)
+        return "\n".join(
+            f"{h['memory_id']}  [{h.get('memory_type', 'episodic')}]  {h['summary']}" for h in hits
+        )
 
     return _run_with_surface(args, op, human)
 
@@ -378,10 +387,41 @@ def _cmd_memory_feedback(args: argparse.Namespace) -> int:
 
 def _cmd_memory_forget(args: argparse.Namespace) -> int:
     async def op(surface: AccessSurface, ctx: ActorContext) -> dict[str, Any]:
-        await surface.memory_forget(ctx, args.memory_id, reason=args.reason)
+        forget_kwargs: dict[str, Any] = {}
+        if getattr(args, "superseded_by", None):
+            forget_kwargs["superseded_by"] = args.superseded_by
+        await surface.memory_forget(ctx, args.memory_id, reason=args.reason, **forget_kwargs)
         return {"ok": True}
 
     return _run_with_surface(args, op, lambda p: "retired")
+
+
+def _cmd_memory_supersede(args: argparse.Namespace) -> int:
+    async def op(surface: AccessSurface, ctx: ActorContext) -> dict[str, Any]:
+        sup_kwargs: dict[str, Any] = {}
+        if getattr(args, "type", None):
+            sup_kwargs["type"] = args.type
+        if getattr(args, "scope", None):
+            sup_kwargs["scope"] = args.scope
+        if getattr(args, "confidence", None) is not None:
+            sup_kwargs["confidence"] = args.confidence
+        if getattr(args, "brain_variant", None):
+            sup_kwargs["brain_variant"] = args.brain_variant
+        if getattr(args, "specialization", None):
+            sup_kwargs["specializations"] = list(args.specialization)
+        return await surface.memory_supersede(
+            ctx,
+            old_memory_id=args.old_memory_id,
+            summary=args.summary,
+            reason=args.reason,
+            **sup_kwargs,
+        )
+
+    return _run_with_surface(
+        args,
+        op,
+        lambda p: f"superseded {p['old_memory_id']} -> {p['new_memory_id']}",
+    )
 
 
 def _cmd_memory_promote(args: argparse.Namespace) -> int:
@@ -1323,6 +1363,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="specialist tag for this episode (repeatable)",
     )
     p_add.add_argument("--brain-variant", default=None, help="optional brain variant tag")
+    p_add.add_argument(
+        "--type-hint",
+        default=None,
+        choices=sorted(MEMORY_TYPES),
+        help="optional non-authoritative distillation type hint (episodic, semantic, procedural)",
+    )
     p_add.set_defaults(func=_cmd_memory_add)
 
     p_search = mem_sub.add_parser("search", help="scoped retrieval")
@@ -1331,6 +1377,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--domain-id", default=None, help="optional department/domain focus id")
     p_search.add_argument("--brain-variant", default=None, help="optional brain variant filter")
     p_search.add_argument("--specialization", default=None, help="optional specialist tag filter")
+    p_search.add_argument(
+        "--memory-type",
+        action="append",
+        default=[],
+        choices=sorted(MEMORY_TYPES),
+        help="filter by memory type (episodic, semantic, procedural; repeatable)",
+    )
     p_search.add_argument("-k", type=int, default=8)
     p_search.add_argument(
         "--include-knowledge",
@@ -1352,7 +1405,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_forget = mem_sub.add_parser("forget", help="retire a memory (soft, audited)")
     p_forget.add_argument("--memory-id", required=True)
     p_forget.add_argument("--reason", required=True)
+    p_forget.add_argument(
+        "--superseded-by",
+        default=None,
+        help="optional replacement memory_id recorded in provenance",
+    )
     p_forget.set_defaults(func=_cmd_memory_forget)
+
+    p_supersede = mem_sub.add_parser(
+        "supersede", help="atomically replace a memory preserving supersedes lineage"
+    )
+    p_supersede.add_argument("--old-memory-id", required=True)
+    p_supersede.add_argument("--summary", required=True)
+    p_supersede.add_argument("--reason", required=True)
+    p_supersede.add_argument("--type", default=None, choices=sorted(MEMORY_TYPES))
+    p_supersede.add_argument(
+        "--scope", default=None, choices=["agent", "project", "domain", "space"]
+    )
+    p_supersede.add_argument("--confidence", type=float, default=None)
+    p_supersede.add_argument("--brain-variant", default=None)
+    p_supersede.add_argument("--specialization", action="append", default=[])
+    p_supersede.set_defaults(func=_cmd_memory_supersede)
 
     p_promote = mem_sub.add_parser(
         "promote", help="governed promotion of an L2 memory up the ADR-07 scope ladder"
