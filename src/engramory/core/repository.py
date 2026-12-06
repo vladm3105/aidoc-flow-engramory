@@ -899,20 +899,16 @@ class Repository:
                 ).fetchone()
                 if row is None or row["valid_to"] is not None:
                     raise KeyError(old_memory_id)
+                mem_scope = str(row["scope"])
+                if mem_scope == "agent" and caller_agent_id and row["agent_id"] != caller_agent_id:
+                    raise PermissionError(
+                        "supersede_memory denied: private agent memory belongs to another agent"
+                    )
                 if allowed_scopes is not None:
-                    mem_scope = str(row["scope"])
                     granted = set(allowed_scopes)
                     if mem_scope not in granted:
                         raise PermissionError(
                             f"supersede_memory denied: scope {mem_scope!r} not in caller scopes"
-                        )
-                    if (
-                        mem_scope == "agent"
-                        and caller_agent_id
-                        and row["agent_id"] != caller_agent_id
-                    ):
-                        raise PermissionError(
-                            "supersede_memory denied: private agent memory belongs to another agent"
                         )
                     if (
                         mem_scope == "project"
@@ -933,6 +929,21 @@ class Repository:
                         raise PermissionError(
                             "supersede_memory denied: memory belongs to another domain"
                         )
+
+                # Retire old_memory_id first under the FOR UPDATE lock so live partial
+                # unique indexes (e.g. uq_memories_episode_variant) do not collide when
+                # replacement provenance retains episode_id and brain_variant.
+                retire_cur = await conn.execute(
+                    """
+                    UPDATE memories
+                    SET valid_to = now(),
+                        status = 'superseded'
+                    WHERE id = %(old_id)s AND tenant_id = %(tenant_id)s AND valid_to IS NULL
+                    """,
+                    {"old_id": old_memory_id, "tenant_id": tenant_id},
+                )
+                if retire_cur.rowcount != 1:
+                    raise KeyError(old_memory_id)
 
                 new_prov = thaw_mapping(new_memory.provenance)
                 new_prov["supersedes"] = old_memory_id
@@ -985,33 +996,31 @@ class Repository:
                 if ins_row is None:
                     raise RuntimeError("INSERT INTO memories during supersede did not return id")
                 new_id = str(ins_row["id"])
-                cur = await conn.execute(
+                await conn.execute(
                     """
                     UPDATE memories
-                    SET valid_to = now(),
-                        status = 'superseded',
-                        provenance = CASE
-                            WHEN %(reason)s::text IS NOT NULL THEN
-                                jsonb_set(
-                                    jsonb_set(
-                                        COALESCE(provenance, '{}'::jsonb),
-                                        '{retire_reason}',
-                                        to_jsonb(%(reason)s::text),
-                                        true
-                                    ),
-                                    '{superseded_by}',
-                                    to_jsonb(%(new_id)s::text),
-                                    true
-                                )
-                            ELSE
+                    SET provenance = CASE
+                        WHEN %(reason)s::text IS NOT NULL THEN
+                            jsonb_set(
                                 jsonb_set(
                                     COALESCE(provenance, '{}'::jsonb),
-                                    '{superseded_by}',
-                                    to_jsonb(%(new_id)s::text),
+                                    '{retire_reason}',
+                                    to_jsonb(%(reason)s::text),
                                     true
-                                )
-                        END
-                    WHERE id = %(old_id)s AND tenant_id = %(tenant_id)s AND valid_to IS NULL
+                                ),
+                                '{superseded_by}',
+                                to_jsonb(%(new_id)s::text),
+                                true
+                            )
+                        ELSE
+                            jsonb_set(
+                                COALESCE(provenance, '{}'::jsonb),
+                                '{superseded_by}',
+                                to_jsonb(%(new_id)s::text),
+                                true
+                            )
+                    END
+                    WHERE id = %(old_id)s AND tenant_id = %(tenant_id)s
                     """,
                     {
                         "old_id": old_memory_id,
@@ -1020,8 +1029,6 @@ class Repository:
                         "reason": clean_reason,
                     },
                 )
-                if cur.rowcount != 1:
-                    raise KeyError(old_memory_id)
                 return new_id
 
     async def record_feedback(

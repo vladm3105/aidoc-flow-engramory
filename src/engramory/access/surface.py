@@ -862,11 +862,11 @@ class AccessSurface:
             raise KeyError(old_memory_id)
 
         eff_scope = scope or old_mem.scope
-        if scope is None and eff_scope != "agent":
+        if old_mem.scope != initial_scope:
             await self._decide(
                 ctx,
                 "memory_supersede",
-                TargetScope(tenant_id=ctx.tenant_id, scope=eff_scope),
+                TargetScope(tenant_id=ctx.tenant_id, scope=old_mem.scope),
                 note=clean_reason,
             )
         eff_domain_id = await self._enforce_domain_boundary(
@@ -940,7 +940,7 @@ class AccessSurface:
             confidence=eff_conf if eff_conf is not None else float(old_mem.confidence),
             status="active",
             source_trust="agent",
-            agent_id=old_mem.agent_id if eff_scope == "agent" else ctx.agent_id,
+            agent_id=ctx.agent_id,
             project_id=old_mem.project_id or ctx.project_id,
             domain_id=eff_domain_id,
             tenant_id=ctx.tenant_id,

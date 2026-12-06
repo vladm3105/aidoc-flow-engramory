@@ -93,7 +93,7 @@ nodes:
   depends_on:
   - TASK.08.14.a001
   command: uv run pytest -q tests/unit/test_experience_pipeline.py tests/unit/test_repository_unit.py
-  compensation: git checkout c79d79a -- src/engramory/workers/distillation.py src/engramory/adapters/dev/llm_litellm.py src/engramory/core/
+  compensation: git checkout 7ef888e -- src/engramory/workers/distillation.py src/engramory/adapters/dev/llm_litellm.py src/engramory/core/
   properties:
     session: 1
     execution_status: DONE
@@ -120,7 +120,7 @@ nodes:
   depends_on:
   - TASK.08.14.a002
   command: uv run pytest -q tests/unit/test_cli_and_surface_coverage.py tests/unit/test_mcp_server.py tests/unit/test_authz.py
-  compensation: git checkout c79d79a -- src/engramory/access/ src/engramory/mcp/ src/engramory/cli.py
+  compensation: git checkout 7ef888e -- src/engramory/access/ src/engramory/mcp/ src/engramory/cli.py
   properties:
     session: 1
     execution_status: DONE
@@ -148,7 +148,7 @@ nodes:
   depends_on:
   - TASK.08.14.a003
   command: task doctor && task check && task sdd:check && task ci
-  compensation: git checkout c79d79a -- docs/ tests/
+  compensation: git checkout 7ef888e -- docs/ tests/
   properties:
     session: 1
     execution_status: DONE

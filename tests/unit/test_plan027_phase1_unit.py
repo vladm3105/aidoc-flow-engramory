@@ -324,7 +324,7 @@ async def test_surface_mcp_cli_memory_types_type_hint_and_supersede() -> None:
 
 
 @pytest.mark.asyncio
-async def test_memory_core_forwards_memory_types_and_superseded_by() -> None:
+async def test_memory_core_forwards_memory_types_superseded_by_and_supersede() -> None:
     repo = AsyncMock()
     core = MemoryCore(repo=repo, default_tenant_id="t1")
     repo.get_memories.return_value = []
@@ -333,3 +333,23 @@ async def test_memory_core_forwards_memory_types_and_superseded_by() -> None:
 
     await core.forget(memory_id="m1", reason="newer", superseded_by="m2", agent_id="a1")
     assert repo.retire_memory.await_args.kwargs["superseded_by"] == "m2"
+
+    repo.supersede_memory.return_value = "m2"
+    repl = Memory(
+        agent_id="a1",
+        tenant_id="t1",
+        scope="agent",
+        type="semantic",
+        content_raw="new",
+        summary="new",
+        embedding_model="none/interim-reflect",
+        provenance={"source": "test"},
+    )
+    new_id = await core.supersede(
+        old_memory_id="m1",
+        new_memory=repl,
+        reason="refinement",
+        agent_id="a1",
+    )
+    assert new_id == "m2"
+    assert repo.supersede_memory.await_args.kwargs["caller_agent_id"] == "a1"

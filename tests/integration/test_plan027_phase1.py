@@ -392,3 +392,87 @@ async def test_consolidate_partition_lineage_and_supersede_atomic(repo: Reposito
     )
     with pytest.raises(ValidationError):
         await surface.memory_forget(ctx, m_proc, reason="bad link", superseded_by=foreign_id)
+
+    # Cross-agent supersede defenses + episode_id/brain_variant preservation:
+    # 1. Agent-B cannot supersede Agent-A's private agent-scoped memory via MemoryCore.supersede
+    from engramory.core.memory import MemoryCore
+
+    core = MemoryCore(repo=repo, default_tenant_id="t-cons")
+    priv_a = await repo.upsert_memory(
+        Memory(
+            tenant_id="t-cons",
+            agent_id="agent-a",
+            project_id="p-cons",
+            scope="agent",
+            type="semantic",
+            content_raw="agent-a private",
+            summary="agent-a private",
+            embedding_model="none/interim-reflect",
+            provenance={"episode_id": "ep-sup-1", "brain_variant": "default"},
+        )
+    )
+    with pytest.raises(PermissionError):
+        await core.supersede(
+            old_memory_id=priv_a,
+            new_memory=Memory(
+                agent_id="agent-b",
+                tenant_id="t-cons",
+                scope="agent",
+                type="semantic",
+                content_raw="hijack",
+                summary="hijack",
+                embedding_model="none/interim-reflect",
+                provenance={"episode_id": "ep-sup-1", "brain_variant": "default"},
+            ),
+            reason="unauthorized",
+            agent_id="agent-b",
+        )
+    # Agent-A CAN supersede preserving episode_id + brain_variant without UniqueViolation
+    sup_a = await core.supersede(
+        old_memory_id=priv_a,
+        new_memory=Memory(
+            agent_id="agent-a",
+            tenant_id="t-cons",
+            project_id="p-cons",
+            scope="agent",
+            type="semantic",
+            content_raw="agent-a v2",
+            summary="agent-a v2",
+            embedding_model="none/interim-reflect",
+            provenance={"episode_id": "ep-sup-1", "brain_variant": "default"},
+        ),
+        reason="refresh",
+        agent_id="agent-a",
+    )
+    assert sup_a != priv_a
+
+    # 2. Agent-B superseding shared project memory by Agent-A into scope='agent'
+    #    must write replacement under agent-B's namespace (never agent-A's) & audit project scope.
+    proj_a = await repo.upsert_memory(
+        Memory(
+            tenant_id="t-cons",
+            agent_id="agent-a",
+            project_id="p-cons",
+            scope="project",
+            type="semantic",
+            content_raw="shared project fact",
+            summary="shared project fact",
+            embedding_model="none/interim-reflect",
+            provenance={"source": "test"},
+        )
+    )
+    ctx_b = ActorContext(
+        agent_id="agent-b",
+        project_id="p-cons",
+        tenant_id="t-cons",
+        scopes=frozenset({"agent", "project"}),
+    )
+    sup_b = await surface.memory_supersede(
+        ctx_b,
+        old_memory_id=proj_a,
+        summary="agent-b local override",
+        reason="local personalization",
+        scope="agent",
+    )
+    new_b = await repo.get_memory(sup_b["new_memory_id"], tenant_id="t-cons")
+    assert new_b is not None and new_b.agent_id == "agent-b" and new_b.scope == "agent"

@@ -112,9 +112,9 @@ scope:
   - tests/unit/test_plan027_phase1_unit.py
 implementation:
   steps:
-  - step: Archive SPEC-01..04 pre-edit snapshots to docs/archive/CHG-014/ and update SPEC-01..04
-    phase: sdd_lifecycle
-    artifact: SPEC-01, SPEC-02, SPEC-03, SPEC-04
+  - step: "Archived SPEC-01..04 pre-edit snapshots to docs/archive/CHG-014/ and updated SPEC-01..04 in pre-req PR #11 (pc-task-1488 at 7ef888e)"
+    phase: documentation_sync
+    artifact: SPEC-01, SPEC-02, SPEC-03, SPEC-04 (committed on base 7ef888e)
     archive_path: docs/archive/CHG-014/
     current_version: '1.5'
     new_version: '1.6'
@@ -128,18 +128,6 @@ implementation:
     artifact: IPLAN-00_index and docs/
     status: Completed
   artifacts_modified:
-  - id: SPEC-01
-    file: docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
-    change_type: modified
-  - id: SPEC-02
-    file: docs/sdd/06_SPEC/SPEC-02_memory_store.yaml
-    change_type: modified
-  - id: SPEC-03
-    file: docs/sdd/06_SPEC/SPEC-03_retrieval_graph.yaml
-    change_type: modified
-  - id: SPEC-04
-    file: docs/sdd/06_SPEC/SPEC-04_distillation_engine.yaml
-    change_type: modified
   - id: IPLAN-14
     file: docs/sdd/08_IPLAN/IPLAN-14_memory-type-integration-distillation-and-ranking.swf.yaml
     change_type: created
