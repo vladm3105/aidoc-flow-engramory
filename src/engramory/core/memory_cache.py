@@ -181,19 +181,23 @@ async def get_or_init_epoch(cache: CachePort | None, tenant_id: str) -> str | No
         return None
     ek = epoch_key(tenant_id)
     try:
+        seed = _new_epoch_seed()
         raw = await cache.get(key=ek)
-        if raw:
+        if raw is not None:
             decoded = raw.decode("ascii", errors="ignore").strip()
             if decoded.isdigit() and decoded != "0":
                 return decoded
-        seed = _new_epoch_seed()
+            await cache.set(key=ek, value=seed, ttl_seconds=EPOCH_TTL_SECONDS)
+            return seed.decode("ascii")
         if await cache.set_nx(key=ek, value=seed, ttl_seconds=EPOCH_TTL_SECONDS):
             return seed.decode("ascii")
         raw2 = await cache.get(key=ek)
-        if raw2:
+        if raw2 is not None:
             decoded2 = raw2.decode("ascii", errors="ignore").strip()
             if decoded2.isdigit() and decoded2 != "0":
                 return decoded2
+            await cache.set(key=ek, value=seed, ttl_seconds=EPOCH_TTL_SECONDS)
+            return seed.decode("ascii")
     except Exception as exc:  # noqa: BLE001  # reason: cache failures must degrade fail-open to DB reads
         logger.debug("Epoch lookup bypassed (fail-open): %s", exc)
     return None
