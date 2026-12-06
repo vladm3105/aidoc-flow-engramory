@@ -609,17 +609,25 @@ async def test_knowledge_memory_nats_litellm_jwt_and_mcp_coverage(tmp_path: Path
     await live_nats.close()
 
     # 3. LiteLLMAdapter chat/describe_image/transcribe_audio + size guards
-    litellm = LiteLLMAdapter(base_url="http://127.0.0.1:4000")
-    resp_ok = MagicMock()
-    resp_ok.__enter__ = MagicMock(return_value=resp_ok)
-    resp_ok.__exit__ = MagicMock(return_value=False)
-    resp_ok.read.return_value = json.dumps(
-        {"choices": [{"message": {"content": "described"}}], "text": "hello", "segments": []}
-    ).encode()
-    with patch("urllib.request.urlopen", return_value=resp_ok):
-        assert await litellm.describe_image(image_bytes=b"png") == "described"
-        tr = await litellm.transcribe_audio(audio_bytes=b"wav")
-        assert tr["text"] == "hello"
+    import httpx
+
+    litellm = LiteLLMAdapter(
+        base_url="http://127.0.0.1:4000",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "described"}}],
+                    "text": "hello",
+                    "segments": [],
+                },
+            )
+        ),
+    )
+    assert await litellm.describe_image(image_bytes=b"png") == "described"
+    tr = await litellm.transcribe_audio(audio_bytes=b"wav")
+    assert tr["text"] == "hello"
+    await litellm.aclose()
     with pytest.raises(ValueError, match="MAX_VISION_IMAGE_BYTES"):
         await litellm.describe_image(image_bytes=b"x" * (MAX_VISION_IMAGE_BYTES + 1))
     with pytest.raises(ValueError, match="MAX_AUDIO_BYTES"):

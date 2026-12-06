@@ -551,25 +551,29 @@ def test_m4_multimodal_parsers_enrichment_litellm_citations_experience(tmp_path:
     assert s1.content == "tiny"
 
     # 8. LiteLLMAdapter CRLF stripping, MAX_RESPONSE_BYTES, unconditional dimensions
+    import httpx
+
     assert _strip_crlf('bad\r\n"name') == "badname"
     adapter = LiteLLMAdapter(
-        base_url="http://127.0.0.1:4000", default_embed_model="embed-x", default_embed_dims=1536
+        base_url="http://127.0.0.1:4000",
+        default_embed_model="embed-x",
+        default_embed_dims=1536,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, content=b"x" * (MAX_RESPONSE_BYTES + 1))
+        ),
     )
-    oversized_resp = MagicMock()
-    oversized_resp.__enter__ = MagicMock(return_value=oversized_resp)
-    oversized_resp.__exit__ = MagicMock(return_value=False)
-    oversized_resp.read.return_value = b"x" * (MAX_RESPONSE_BYTES + 1)
-    with patch("urllib.request.urlopen", return_value=oversized_resp):
-        with pytest.raises(RuntimeError, match="MAX_RESPONSE_BYTES"):
-            adapter._sync_request("embeddings", {"input": ["hi"]})
+    with pytest.raises(RuntimeError, match="MAX_RESPONSE_BYTES"):
+        asyncio.run(adapter._post_json("embeddings", {"input": ["hi"]}))
+    asyncio.run(adapter.aclose())
 
     seen_payloads: list[dict[str, object]] = []
 
-    def _capture_sync(ep: str, payload: dict[str, object]) -> dict[str, object]:
+    async def _capture_post(ep: str, payload: dict[str, object]) -> dict[str, object]:
+        del ep
         seen_payloads.append(payload)
         return {"data": [{"embedding": [0.1] * 1536}]}
 
-    with patch.object(adapter, "_sync_request", side_effect=_capture_sync):
+    with patch.object(adapter, "_post_json", side_effect=_capture_post):
         vecs = asyncio.run(adapter.embed(texts=["hello"]))
     assert len(vecs) == 1 and seen_payloads[0]["dimensions"] == 1536
 
