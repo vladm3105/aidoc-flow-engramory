@@ -15,9 +15,9 @@ title: "Access Surface & Authorization"
 
 document_control:
   status: Approved
-  version: "1.5"
+  version: "1.6"
   date_created: "2026-06-22T00:00:00"
-  last_updated: "2026-11-22T00:00:00"
+  last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
   component: "AccessSurface"
   tdd_ready_score: "98/100"
@@ -49,13 +49,13 @@ interfaces:
   exports:
     - name: "memory_search"
       type: "async function"
-      signature: "async def memory_search(ctx, query, *, scope='agent', tenant_id=None, domain_id=None, brain_variant=None, specialization=None, k=8, token_budget=2000, expand_graph=False, include_knowledge=False) -> list[MemoryHit]"
-      description: "Scoped retrieval of L0 knowledge and L2 distilled memory within @threshold:PRD.01.perf.context_token_budget . Quarantined/superseded rows stay unreachable (EARS.01.03.b800)."
-      errors: ["AuthzError", "StoreUnavailable"]
+      signature: "async def memory_search(ctx, query, *, scope='agent', tenant_id=None, domain_id=None, brain_variant=None, specialization=None, memory_types=None, k=8, token_budget=2000, expand_graph=False, include_knowledge=False) -> list[MemoryHit]"
+      description: "Scoped retrieval of L0 knowledge and L2 distilled memory filtered optionally by memory_types within @threshold:PRD.01.perf.context_token_budget . Quarantined/superseded rows stay unreachable (EARS.01.03.b800)."
+      errors: ["AuthzError", "ValidationError", "StoreUnavailable"]
     - name: "memory_add"
       type: "async function"
-      signature: "async def memory_add(ctx, *, content, kind='note', scope='agent', domain_id=None, specializations=None, brain_variant=None, metadata=None) -> str"
-      description: "Append a poisoning-screened episode in caller scope with bounded content/metadata, domain_id, brain_variant, and specializations."
+      signature: "async def memory_add(ctx, *, content, kind='note', scope='agent', domain_id=None, specializations=None, brain_variant=None, type_hint=None, metadata=None) -> str"
+      description: "Append a poisoning-screened episode in caller scope with bounded content/metadata, domain_id, brain_variant, specializations, and optional non-authoritative type_hint."
       errors: ["AuthzError", "GovernedWriteRejected", "ValidationError", "StoreUnavailable"]
     - name: "memory_feedback"
       type: "async function"
@@ -64,9 +64,14 @@ interfaces:
       errors: ["AuthzError"]
     - name: "memory_forget"
       type: "async function"
-      signature: "async def memory_forget(ctx, memory_id, *, reason) -> None"
-      description: "Soft-retire and supersede a memory within caller scope/ownership with audit reason."
-      errors: ["AuthzError"]
+      signature: "async def memory_forget(ctx, memory_id, *, reason, superseded_by=None) -> None"
+      description: "Soft-retire a memory within caller scope/ownership with audit reason and optional validated superseded_by target recorded in provenance."
+      errors: ["AuthzError", "ValidationError"]
+    - name: "memory_supersede"
+      type: "async function"
+      signature: "async def memory_supersede(ctx, *, old_memory_id, summary, reason, type=None, scope=None, confidence=None, brain_variant=None, specializations=None) -> dict[str, Any]"
+      description: "Atomically insert replacement Memory carrying supersedes=old_memory_id and soft-retire old_memory_id within tenant/caller scope."
+      errors: ["AuthzError", "GovernedWriteRejected", "ValidationError", "KeyError", "StoreUnavailable"]
     - name: "agent_profile_get"
       type: "async function"
       signature: "async def agent_profile_get(ctx) -> AgentProfile"
