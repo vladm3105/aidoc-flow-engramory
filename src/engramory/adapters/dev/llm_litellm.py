@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -84,7 +85,9 @@ class LiteLLMAdapter:
             else (float(env_timeout) if env_timeout else 30.0)
         )
         self._transport = transport
-        self._clients: dict[int, httpx.AsyncClient] = {}
+        self._clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+            weakref.WeakKeyDictionary()
+        )
 
     @property
     def embed_model(self) -> str:
@@ -99,9 +102,8 @@ class LiteLLMAdapter:
 
     def _client(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
-        loop_id = id(loop)
-        client = self._clients.get(loop_id)
-        if client is None or client.is_closed:
+        client = self._clients.get(loop)
+        if client is None or client.is_closed or loop.is_closed():
             limits = httpx.Limits(
                 max_connections=64,
                 max_keepalive_connections=32,
@@ -112,7 +114,7 @@ class LiteLLMAdapter:
             if self._transport is not None:
                 kwargs["transport"] = self._transport
             client = httpx.AsyncClient(**kwargs)
-            self._clients[loop_id] = client
+            self._clients[loop] = client
         return client
 
     async def _stream_post(
@@ -179,12 +181,12 @@ class LiteLLMAdapter:
         return await self._stream_post(url, content=bytes(body), headers=headers)
 
     async def aclose(self) -> None:
-        """Close all loop-local pooled httpx.AsyncClient instances."""
-        clients = list(self._clients.values())
+        """Close loop-local pooled httpx.AsyncClient instances bound to active loops."""
+        items = list(self._clients.items())
         self._clients.clear()
-        for client in clients:
+        for owner_loop, client in items:
             try:
-                if not client.is_closed:
+                if not owner_loop.is_closed() and not client.is_closed:
                     await client.aclose()
             except Exception as exc:  # noqa: BLE001  # reason: close() must not raise during adapter teardown
                 logger.debug("LiteLLMAdapter client close ignored: %s", exc)

@@ -98,24 +98,21 @@ def l2_search_key(
     expand_graph: bool,
     query: str,
 ) -> str:
-    return (
-        "eng:l2s:"
-        + _hash_parts(
-            "l2s",
-            tenant_id,
-            epoch,
-            agent_id,
-            project_id or "",
-            domain_id or "",
-            ",".join(scopes),
-            brain_variant or "",
-            specialization or "",
-            ",".join(memory_types) if memory_types is not None else "*",
-            str(k),
-            "none" if token_budget is None else str(token_budget),
-            "1" if expand_graph else "0",
-            normalize_query_text(query),
-        )
+    return "eng:l2s:" + _hash_parts(
+        "l2s",
+        tenant_id,
+        epoch,
+        agent_id,
+        project_id or "",
+        domain_id or "",
+        ",".join(sorted(scopes)),
+        brain_variant or "",
+        specialization or "",
+        ",".join(sorted(memory_types)) if memory_types is not None else "*",
+        str(k),
+        "none" if token_budget is None else str(token_budget),
+        "1" if expand_graph else "0",
+        normalize_query_text(query),
     )
 
 
@@ -134,23 +131,20 @@ def l0_kb_key(
     limit: int,
     query: str,
 ) -> str:
-    return (
-        "eng:l0k:"
-        + _hash_parts(
-            "l0k",
-            tenant_id,
-            epoch,
-            agent_id,
-            project_id or "",
-            domain_id or "",
-            scope or "",
-            ",".join(sorted(allowed_scopes)),
-            modality or "",
-            "1" if expand_graph else "0",
-            str(graph_depth),
-            str(limit),
-            normalize_query_text(query),
-        )
+    return "eng:l0k:" + _hash_parts(
+        "l0k",
+        tenant_id,
+        epoch,
+        agent_id,
+        project_id or "",
+        domain_id or "",
+        scope or "",
+        ",".join(sorted(allowed_scopes)),
+        modality or "",
+        "1" if expand_graph else "0",
+        str(graph_depth),
+        str(limit),
+        normalize_query_text(query),
     )
 
 
@@ -175,31 +169,35 @@ def unpack_embedding_f32(raw: bytes | None) -> list[float] | None:
 def _new_epoch_seed() -> bytes:
     """Non-zero strictly increasing millisecond+CSPRNG seed valid for Redis INCR."""
     ms = time.time_ns() // 1_000_000
-    seed_val = (ms * 1000) + secrets.randbelow(1000)
+    seed_val = (ms * 1_000_000) + secrets.randbelow(1_000_000)
     if seed_val <= 0:
-        seed_val = secrets.randbelow(900000) + 100000
+        seed_val = secrets.randbelow(900_000) + 100_000
     return str(seed_val).encode("ascii")
 
 
 async def get_or_init_epoch(cache: CachePort | None, tenant_id: str) -> str | None:
-    """Return current non-zero tenant epoch, or None on cache loss (never '0')."""
+    """Return current non-zero numeric tenant epoch, or None on cache loss (never '0')."""
     if cache is None:
         return None
     ek = epoch_key(tenant_id)
     try:
-        raw = await cache.get(key=ek)
-        if raw:
-            decoded = raw.decode("ascii", errors="ignore").strip()
-            if decoded and decoded != "0":
-                return decoded
         seed = _new_epoch_seed()
+        raw = await cache.get(key=ek)
+        if raw is not None:
+            decoded = raw.decode("ascii", errors="ignore").strip()
+            if decoded.isdigit() and decoded != "0":
+                return decoded
+            await cache.set(key=ek, value=seed, ttl_seconds=EPOCH_TTL_SECONDS)
+            return seed.decode("ascii")
         if await cache.set_nx(key=ek, value=seed, ttl_seconds=EPOCH_TTL_SECONDS):
             return seed.decode("ascii")
         raw2 = await cache.get(key=ek)
-        if raw2:
+        if raw2 is not None:
             decoded2 = raw2.decode("ascii", errors="ignore").strip()
-            if decoded2 and decoded2 != "0":
+            if decoded2.isdigit() and decoded2 != "0":
                 return decoded2
+            await cache.set(key=ek, value=seed, ttl_seconds=EPOCH_TTL_SECONDS)
+            return seed.decode("ascii")
     except Exception as exc:  # noqa: BLE001  # reason: cache failures must degrade fail-open to DB reads
         logger.debug("Epoch lookup bypassed (fail-open): %s", exc)
     return None
@@ -213,8 +211,9 @@ async def bump_epoch(cache: CachePort | None, tenant_id: str) -> None:
     try:
         seed = _new_epoch_seed()
         if not await cache.set_nx(key=ek, value=seed, ttl_seconds=EPOCH_TTL_SECONDS):
-            await cache.incr(key=ek)
-            await cache.expire(key=ek, ttl_seconds=EPOCH_TTL_SECONDS)
+            new_val = await cache.incr(key=ek)
+            if new_val > 0:
+                await cache.expire(key=ek, ttl_seconds=EPOCH_TTL_SECONDS)
     except Exception as exc:  # noqa: BLE001  # reason: cache invalidation failure must never block mutations
         logger.debug("Epoch bump ignored (fail-open): %s", exc)
 
@@ -329,7 +328,7 @@ async def read_l1_episodes(
     session_id: str | None = None,
     limit: int = L1_MAX_ITEMS,
 ) -> list[dict[str, Any]]:
-    if cache is None:
+    if cache is None or limit <= 0:
         return []
     target_k = (
         l1_sess_key(tenant_id, agent_id, session_id)
@@ -337,7 +336,7 @@ async def read_l1_episodes(
         else l1_key(tenant_id, agent_id, project_id)
     )
     try:
-        raw_items = await cache.lrange(key=target_k, start=0, stop=max(0, limit - 1))
+        raw_items = await cache.lrange(key=target_k, start=0, stop=limit - 1)
     except Exception:  # noqa: BLE001  # reason: L1 read fails open to PG fallback
         return []
     out: list[dict[str, Any]] = []
@@ -416,18 +415,32 @@ def filter_l1_records(
         if eff_variant is not None and raw.get("brain_variant") != eff_variant:
             continue
         if eff_spec is not None:
-            specs = raw.get("specializations") or []
-            if eff_spec not in specs:
+            specs = raw.get("specializations")
+            if not isinstance(specs, list | tuple) or eff_spec not in specs:
                 continue
         seen_ids.add(ep_id)
         content_lower = str(raw.get("content") or "").lower()
         lexical_hits = sum(1 for t in terms if t in content_lower)
         lexical_score = (lexical_hits / len(terms)) if terms else 0.0
-        age_sec = max(0.0, now_ts - float(raw.get("ts") or now_ts))
+        raw_ts = raw.get("ts")
+        try:
+            item_ts = float(raw_ts) if raw_ts is not None else now_ts
+        except (TypeError, ValueError):
+            item_ts = now_ts
+        age_sec = max(0.0, now_ts - item_ts)
         recency = 1.0 / (1.0 + (age_sec / 3600.0))
         score = round(0.4 + (0.4 * lexical_score) + (0.2 * recency), 6)
         results.append((dict(raw), score))
-    results.sort(key=lambda item: (item[1], float(item[0].get("ts") or 0.0)), reverse=True)
+
+    def _sort_key(item: tuple[dict[str, Any], float]) -> tuple[float, float]:
+        raw_item_ts = item[0].get("ts")
+        try:
+            ts_val = float(raw_item_ts) if raw_item_ts is not None else 0.0
+        except (TypeError, ValueError):
+            ts_val = 0.0
+        return (item[1], ts_val)
+
+    results.sort(key=_sort_key, reverse=True)
     return results
 
 
