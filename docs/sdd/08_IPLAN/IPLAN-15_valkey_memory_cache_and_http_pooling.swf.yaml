@@ -1,0 +1,281 @@
+# IPLAN-15_valkey_memory_cache_and_http_pooling.swf.yaml — Executable Implementation Plan (CNCF v0.8 DSL)
+# Authorizing CHG: CHG-015 | @spec: SPEC-06 | @tdd: TDD.01.04.d400
+
+doc_id: IPLAN-15
+title: "Near-Real-Time Valkey Memory Cache & Pooled LiteLLMAdapter (PLAN-027 TASK-2 / pc-task-1452)"
+metadata:
+  id: IPLAN-15
+  title: "Near-Real-Time Valkey Memory Cache & Pooled LiteLLMAdapter (PLAN-027 TASK-2 / pc-task-1452)"
+  status: Completed
+  version: '1.0'
+  authorizing_chg: CHG-015
+  schema_version: '1.0'
+  framework_version: 0.96.25
+  document_type: iplan-document
+  layer: 8
+  subtype: workflow
+  workflow_spec: CNCF-Serverless-Workflow-v0.8
+  author_persona: tech_lead
+  author_playbook: framework/playbooks/08_IPLAN/tech_lead.md
+  workflow_standard: CNCF-Serverless-Workflow-0.8
+  total_sections: 8
+  last_updated: '2026-12-06'
+  tags:
+  - iplan-document
+  - layer-8-artifact
+  - shared-architecture
+  - cncf-workflow
+document_control:
+  iplan_id: IPLAN-15
+  authorizing_chg: CHG-015
+  flow: sdd_to_code
+  flow_code: SDD2C
+  subtype: workflow
+  source_spec: '@spec: SPEC-06'
+  status: Completed
+  version: '1.0'
+  date_created: '2026-12-06T12:00:00'
+  last_updated: '2026-12-06T13:30:00'
+  author: Antigravity + Operator
+  complexity: 4
+  estimated_files: 24
+  session_count: 1
+file_manifest:
+  files:
+  - {"path":".aidoc/stack-policy.yaml","action":"MODIFY","task_id":"TASK.08.15.a001","status":"DONE"}
+  - {"path":"pyproject.toml","action":"MODIFY","task_id":"TASK.08.15.a001","status":"DONE"}
+  - {"path":"uv.lock","action":"MODIFY","task_id":"TASK.08.15.a001","status":"DONE"}
+  - {"path":"docs/sdd/08_IPLAN/IPLAN-00_index.yaml","action":"MODIFY","task_id":"TASK.08.15.a001","status":"DONE"}
+  - {"path":"docs/sdd/08_IPLAN/IPLAN-15_valkey_memory_cache_and_http_pooling.swf.yaml","action":"CREATE","task_id":"TASK.08.15.a001","status":"DONE"}
+  - {"path":"docs/sdd/09_CHG/CHG-015_valkey_memory_cache_and_http_pooling.yaml","action":"CREATE","task_id":"TASK.08.15.a001","status":"DONE"}
+  - {"path":"docs/sdd/graph/SLICE-15_valkey_memory_cache_and_http_pooling.graph.yaml","action":"CREATE","task_id":"TASK.08.15.a001","status":"DONE"}
+  - {"path":"src/engramory/adapters/dev/__init__.py","action":"MODIFY","task_id":"TASK.08.15.a002","status":"DONE"}
+  - {"path":"src/engramory/adapters/dev/cache_valkey.py","action":"CREATE","task_id":"TASK.08.15.a002","status":"DONE"}
+  - {"path":"src/engramory/adapters/factory.py","action":"MODIFY","task_id":"TASK.08.15.a002","status":"DONE"}
+  - {"path":"src/engramory/core/memory.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"src/engramory/core/repository.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"src/engramory/access/authz.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"src/engramory/access/surface.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"src/engramory/workers/distillation.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"src/engramory/workers/runner.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"src/engramory/mcp/server.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"src/engramory/cli.py","action":"MODIFY","task_id":"TASK.08.15.a003","status":"DONE"}
+  - {"path":"docs/ARCHITECTURE.md","action":"MODIFY","task_id":"TASK.08.15.a004","status":"DONE"}
+  - {"path":"docs/CORES.md","action":"MODIFY","task_id":"TASK.08.15.a004","status":"DONE"}
+  - {"path":"tests/conftest.py","action":"MODIFY","task_id":"TASK.08.15.a004","status":"DONE"}
+  - {"path":"tests/security/test_failclosed.py","action":"MODIFY","task_id":"TASK.08.15.a004","status":"DONE"}
+  - {"path":"tests/unit/test_plan027_phase2_unit.py","action":"CREATE","task_id":"TASK.08.15.a004","status":"DONE"}
+  - {"path":"tests/integration/test_plan027_phase2_cache.py","action":"CREATE","task_id":"TASK.08.15.a004","status":"DONE"}
+slices:
+  ref: docs/sdd/graph/SLICE-15_valkey_memory_cache_and_http_pooling.graph.yaml
+workflow:
+  id: IPLAN-15
+  name: plan027_phase2_valkey_memory_cache_and_http_pooling
+  specVersion: '0.8'
+  version: '1.0'
+  start: Step1_TaskA001DepsAndSdd
+  functions:
+  - name: runCommand
+    type: custom
+    operation: shell:exec
+  - name: remediateLayerFindings
+    type: custom
+    operation: sdd:remediate
+  - name: incrementCounter
+    type: custom
+    operation: metrics:counter
+  - name: sealDocumentBaseline
+    type: custom
+    operation: sdd:seal
+  - name: registerGraphBaselineNode
+    type: custom
+    operation: sdd:graph_register
+  - name: emitCloudEvent
+    type: custom
+    operation: cloudevent:emit
+  states:
+  - name: Step1_TaskA001DepsAndSdd
+    type: operation
+    metadata:
+      task_id: TASK.08.15.a001
+    compensatedBy: Rollback_TASK.08.15.a001
+    actions:
+    - name: applyDepsAndSddBaseline
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: uv sync --locked && task sdd:check
+          task_id: TASK.08.15.a001
+    transition: Step2_TaskA002CacheAdapterAndFactory
+  - name: Step2_TaskA002CacheAdapterAndFactory
+    type: operation
+    metadata:
+      task_id: TASK.08.15.a002
+    compensatedBy: Rollback_TASK.08.15.a002
+    actions:
+    - name: implementValkeyAdapterAndFactory
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: uv run pytest -q tests/unit/test_no_vendor_imports.py tests/unit/test_plan027_phase2_unit.py
+          task_id: TASK.08.15.a002
+    transition: Step3_TaskA003SurfaceCoreWorkersMcpCli
+  - name: Step3_TaskA003SurfaceCoreWorkersMcpCli
+    type: operation
+    metadata:
+      task_id: TASK.08.15.a003
+    compensatedBy: Rollback_TASK.08.15.a003
+    actions:
+    - name: wireCacheAcrossSurfaceWorkersMcpCli
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: uv run pytest -q tests/unit/test_plan027_phase2_unit.py tests/security/test_failclosed.py
+          task_id: TASK.08.15.a003
+    transition: Step4_TaskA004IntegrationDocsAndCi
+  - name: Step4_TaskA004IntegrationDocsAndCi
+    type: operation
+    metadata:
+      task_id: TASK.08.15.a004
+    compensatedBy: Rollback_TASK.08.15.a004
+    actions:
+    - name: verifyPhase2ValkeyPgIntegrationAndCi
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: task doctor && task check && task sdd:check && task ci
+          task_id: TASK.08.15.a004
+    transition: EvaluateLayerConsistency
+  - name: EvaluateLayerConsistency
+    type: switch
+    dataConditions:
+    - condition: ${ .consistencyScore >= 1.0 }
+      transition: PassConsistencyGate
+    defaultCondition:
+      transition: EscalateToRemediation
+  - name: EscalateToRemediation
+    type: operation
+    actions:
+    - name: dispatchRemediationAction
+      functionRef:
+        refName: remediateLayerFindings
+        arguments:
+          layer: 08_IPLAN
+          documentId: IPLAN-15
+    transition: SealLayerDocumentBaseline
+  - name: PassConsistencyGate
+    type: operation
+    actions:
+    - name: logConsistencyPass
+      functionRef:
+        refName: incrementCounter
+        arguments:
+          metric: iplan_consistency_gate_pass
+          layer: 08_IPLAN
+          documentId: IPLAN-15
+    transition: SealLayerDocumentBaseline
+  - name: SealLayerDocumentBaseline
+    type: operation
+    actions:
+    - name: sealFrontmatterStatus
+      functionRef:
+        refName: sealDocumentBaseline
+        arguments:
+          documentId: IPLAN-15
+          layer: 08_IPLAN
+          targetStatus: Baselined
+          checksumAlgorithm: SHA-256
+    transition: RegisterSddGraphBaselineNode
+  - name: RegisterSddGraphBaselineNode
+    type: operation
+    actions:
+    - name: updateGraphNode
+      functionRef:
+        refName: registerGraphBaselineNode
+        arguments:
+          nodeType: IplanNode
+          nodeId: IPLAN-15
+          status: Baselined
+          lockIncomingEdges: true
+    transition: EmitLayerHandoffEvent
+  - name: EmitLayerHandoffEvent
+    type: operation
+    actions:
+    - name: publishCompletionEvent
+      functionRef:
+        refName: emitCloudEvent
+        arguments:
+          event: IplanApprovedEvent
+          iplan_id: IPLAN-15
+    end: true
+  - name: Rollback_TASK.08.15.a001
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA001
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 94cc335 -- .aidoc/stack-policy.yaml pyproject.toml uv.lock docs/sdd/
+    end:
+      terminate: true
+  - name: Rollback_TASK.08.15.a002
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA002
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 94cc335 -- src/engramory/adapters/
+    end:
+      terminate: true
+  - name: Rollback_TASK.08.15.a003
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA003
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 94cc335 -- src/engramory/access/ src/engramory/core/ src/engramory/workers/ src/engramory/mcp/ src/engramory/cli.py
+    end:
+      terminate: true
+  - name: Rollback_TASK.08.15.a004
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA004
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 94cc335 -- docs/ tests/
+    end:
+      terminate: true
+session_handoff:
+  current_phase: Completed
+  completed_states:
+  - Step1_TaskA001DepsAndSdd
+  - Step2_TaskA002CacheAdapterAndFactory
+  - Step3_TaskA003SurfaceCoreWorkersMcpCli
+  - Step4_TaskA004IntegrationDocsAndCi
+  pending_states: []
+implementation_contracts:
+  provided:
+    contracts:
+    - { name: "ValkeyThreeTierCacheAndHttpPool", type: "RuntimeContract", note: "Fail-open ValkeyCacheAdapter (<=150ms), L1 working-memory ring + PG cold fallback, float32 query embedding cache, nonce-initialized epoch L2/L0 & L3 profile cache, NATS reflect wake, pooled LiteLLMAdapter" }
+  consumed:
+    dependencies:
+    - { name: "AccessSurface", from: "@spec: SPEC-01", note: "AccessSurface + authz + MCP + CLI memory contracts" }
+    - { name: "PortsAndAdapters", from: "@spec: SPEC-06", note: "Extended stdlib-only CachePort + ValkeyCacheAdapter" }
+tdd_consistency:
+  summary: "Verified via tests/unit/test_plan027_phase2_unit.py, tests/integration/test_plan027_phase2_cache.py, and >=85% coverage gate."
+traceability:
+  upstream:
+  - '@spec: SPEC-01'
+  - '@spec: SPEC-03'
+  - '@spec: SPEC-06'
+  - '@tdd: TDD.01.04.d400'
+  downstream:
+  - '@doc: plans/PLAN-027_memory-integration-cache-and-24x7-readiness.md'
+  - '@test: tests/integration/test_plan027_phase2_cache.py'

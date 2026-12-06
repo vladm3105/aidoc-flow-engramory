@@ -38,6 +38,7 @@ def _down_surface() -> tuple[Repository, AccessSurface]:
 _SURFACE_CALLERS: dict[str, Callable[[AccessSurface, Path], Awaitable[object]]] = {
     "audit_denial": lambda s, _p: s.audit_denial(_CTX, "memory_search", "deny-reason"),
     "memory_search": lambda s, _p: s.memory_search(_CTX, query="anything"),
+    "memory_recent_episodes": lambda s, _p: s.memory_recent_episodes(_CTX),
     "graph_neighbors": lambda s, _p: s.graph_neighbors(_CTX, id="ADR-01"),
     "context_slice": lambda s, _p: s.context_slice(_CTX, task_id="IPLAN-01"),
     "blast_radius": lambda s, _p: s.blast_radius(_CTX, doc_id="ADR-01"),

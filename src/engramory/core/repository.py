@@ -1051,6 +1051,10 @@ class Repository:
             raise ValidationError(
                 "record_feedback requires an L2 memory retrieval_id, not a kb_section hit"
             )
+        if retrieval_id.startswith("ep-ret:"):
+            raise ValidationError(
+                "record_feedback requires an L2 memory retrieval_id, not an L1 episode hit"
+            )
         async with self._conn(tenant_id=tenant_id) as conn:
             async with conn.transaction():
                 prev = await (
@@ -1493,6 +1497,91 @@ class Repository:
                         "limit": limit,
                         "brain_variant": eff_variant,
                         "use_coalesce": use_coalesce,
+                    },
+                )
+            ).fetchall()
+            return [
+                Episode(
+                    agent_id=row["agent_id"],
+                    content_raw=row["content_raw"],
+                    project_id=row["project_id"],
+                    domain_id=row["domain_id"],
+                    tenant_id=row["tenant_id"],
+                    kind=row["kind"],
+                    metadata=row["metadata"] or {},
+                    id=str(row["id"]),
+                )
+                for row in rows
+            ]
+
+    async def get_recent_unreflected_episodes(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        project_id: str | None = None,
+        domain_id: str | None = None,
+        scopes: Sequence[str] | None = None,
+        brain_variant: str | None = None,
+        specialization: str | None = None,
+        session_id: str | None = None,
+        limit: int = 20,
+    ) -> list[Episode]:
+        """Cold-cache fallback: recent unreflected episodes newest-first within scope."""
+        eff_scopes = list(scopes) if scopes is not None else None
+        eff_variant = brain_variant.strip() if brain_variant and brain_variant.strip() else None
+        eff_spec = specialization.strip() if specialization and specialization.strip() else None
+        eff_session = session_id.strip() if session_id and session_id.strip() else None
+        eff_limit = max(1, min(int(limit), 100))
+        async with self._conn(tenant_id=tenant_id) as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT id, agent_id, project_id, domain_id, tenant_id, kind,
+                           content_raw, metadata
+                    FROM episodes e
+                    WHERE e.tenant_id = %(tenant_id)s
+                      AND e.agent_id = %(agent_id)s
+                      AND (%(project_id)s::text IS NULL OR e.project_id = %(project_id)s::text)
+                      AND (%(domain_id)s::text IS NULL OR e.domain_id = %(domain_id)s::text)
+                      AND (
+                          %(scopes)s::text[] IS NULL
+                          OR coalesce(NULLIF(e.metadata->>'scope', ''), 'agent')
+                             = ANY(%(scopes)s::text[])
+                      )
+                      AND (
+                          %(brain_variant)s::text IS NULL
+                          OR NULLIF(btrim(e.metadata->>'brain_variant'), '')
+                             = %(brain_variant)s::text
+                      )
+                      AND (
+                          %(specialization)s::text IS NULL
+                          OR coalesce(e.metadata->'specializations', '[]'::jsonb)
+                             @> jsonb_build_array(%(specialization)s::text)
+                      )
+                      AND (
+                          %(session_id)s::text IS NULL
+                          OR NULLIF(e.metadata->>'session_id', '') = %(session_id)s::text
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memories m
+                          WHERE m.tenant_id = e.tenant_id
+                            AND m.agent_id = e.agent_id
+                            AND m.provenance->>'episode_id' = e.id::text
+                      )
+                    ORDER BY e.ts DESC, e.id DESC
+                    LIMIT %(limit)s
+                    """,
+                    {
+                        "tenant_id": tenant_id,
+                        "agent_id": agent_id,
+                        "project_id": project_id,
+                        "domain_id": domain_id,
+                        "scopes": eff_scopes,
+                        "brain_variant": eff_variant,
+                        "specialization": eff_spec,
+                        "session_id": eff_session,
+                        "limit": eff_limit,
                     },
                 )
             ).fetchall()

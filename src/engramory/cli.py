@@ -263,14 +263,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 async def _close_adapters(adapters: Any, *, repo: Repository | None = None) -> None:
     targets: list[Any] = [
-        getattr(adapters, attr, None) for attr in ("vector", "graph", "events", "storage")
+        getattr(adapters, attr, None)
+        for attr in ("cache", "llm", "vector", "graph", "events", "storage")
     ]
     if repo is not None:
         targets.append(repo)
     for adapter in targets:
-        if adapter is not None and hasattr(adapter, "close"):
+        if adapter is None:
+            continue
+        closer = getattr(adapter, "close", None) or getattr(adapter, "aclose", None)
+        if closer is not None:
             try:
-                res = adapter.close()
+                res = closer()
                 if inspect.isawaitable(res):
                     await res
             except Exception as exc:  # noqa: BLE001  # reason: adapter cleanup must never mask command outcome
@@ -290,6 +294,8 @@ def _run_with_surface(
         graph=adapters.graph,
         llm=getattr(adapters, "llm", None),
         storage=getattr(adapters, "storage", None),
+        cache=getattr(adapters, "cache", None),
+        events=getattr(adapters, "events", None),
     )
 
     async def _runner() -> dict[str, Any]:
@@ -316,12 +322,38 @@ def _cmd_memory_add(args: argparse.Namespace) -> int:
             extra_add_kwargs["brain_variant"] = args.brain_variant
         if getattr(args, "type_hint", None):
             extra_add_kwargs["type_hint"] = args.type_hint
+        if getattr(args, "session_id", None):
+            extra_add_kwargs["session_id"] = args.session_id
         episode_id = await surface.memory_add(
             ctx, content=args.content, kind=args.kind, **extra_add_kwargs
         )
         return {"episode_id": episode_id}
 
     return _run_with_surface(args, op, lambda p: f"episode {p['episode_id']}")
+
+
+def _cmd_memory_recent(args: argparse.Namespace) -> int:
+    async def op(surface: AccessSurface, ctx: ActorContext) -> dict[str, Any]:
+        episodes = await surface.memory_recent_episodes(
+            ctx,
+            scope=getattr(args, "scope", "agent"),
+            session_id=getattr(args, "session_id", None),
+            domain_id=getattr(args, "domain_id", None),
+            brain_variant=getattr(args, "brain_variant", None),
+            specialization=getattr(args, "specialization", None),
+            limit=int(getattr(args, "limit", 20)),
+        )
+        return {"episodes": episodes}
+
+    def human(payload: dict[str, Any]) -> str:
+        eps = payload["episodes"]
+        if not eps:
+            return "no recent episodes"
+        return "\n".join(
+            f"{e['episode_id']}  [{e.get('kind', 'note')}]  {e['content']}" for e in eps
+        )
+
+    return _run_with_surface(args, op, human)
 
 
 def _cmd_memory_search(args: argparse.Namespace) -> int:
@@ -331,6 +363,8 @@ def _cmd_memory_search(args: argparse.Namespace) -> int:
             extra_kwargs["expand_graph"] = True
         if getattr(args, "include_knowledge", False):
             extra_kwargs["include_knowledge"] = True
+        if getattr(args, "no_recent_l1", False):
+            extra_kwargs["include_recent_l1"] = False
         if getattr(args, "domain_id", None):
             extra_kwargs["domain_id"] = args.domain_id
         if getattr(args, "brain_variant", None):
@@ -680,6 +714,8 @@ def _cmd_knowledge_blob_get(args: argparse.Namespace) -> int:
         graph=adapters.graph,
         llm=getattr(adapters, "llm", None),
         storage=getattr(adapters, "storage", None),
+        cache=getattr(adapters, "cache", None),
+        events=getattr(adapters, "events", None),
     )
     out_path = resolve_confined_repo_path(args.out)
 
@@ -735,15 +771,17 @@ def _cmd_worker_start(args: argparse.Namespace) -> int:
     if not tenant_id and config.path != Path(".env"):
         tenant_id = config.ctx.tenant_id
     interval = args.interval or int(os.getenv("ENGRAMORY_REFLECT_INTERVAL_SEC", "300"))
-    return start_daemon(
-        repo,
-        llm=adapters.llm,
-        vector=adapters.vector,
-        events=adapters.events,
-        storage=getattr(adapters, "storage", None),
-        interval_sec=interval,
-        tenant_id=tenant_id,
-    )
+    worker_kwargs: dict[str, Any] = {
+        "llm": adapters.llm,
+        "vector": adapters.vector,
+        "events": adapters.events,
+        "storage": getattr(adapters, "storage", None),
+        "interval_sec": interval,
+        "tenant_id": tenant_id,
+    }
+    if getattr(adapters, "cache", None) is not None:
+        worker_kwargs["cache"] = adapters.cache
+    return start_daemon(repo, **worker_kwargs)
 
 
 def _cmd_profile_get(args: argparse.Namespace) -> int:
@@ -1230,6 +1268,8 @@ def _cmd_mcp_serve(args: argparse.Namespace) -> int:
         graph=adapters.graph,
         llm=getattr(adapters, "llm", None),
         storage=getattr(adapters, "storage", None),
+        cache=getattr(adapters, "cache", None),
+        events=getattr(adapters, "events", None),
     )
 
     async def do_ingest(
@@ -1369,7 +1409,22 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=sorted(MEMORY_TYPES),
         help="optional non-authoritative distillation type hint (episodic, semantic, procedural)",
     )
+    p_add.add_argument("--session-id", default=None, help="optional session id for L1 buffer")
     p_add.set_defaults(func=_cmd_memory_add)
+
+    p_recent = mem_sub.add_parser("recent", help="read recent unreflected L1 episodes")
+    p_recent.add_argument(
+        "--scope",
+        default="agent",
+        choices=["agent", "project", "domain", "space"],
+        help="visibility scope filter",
+    )
+    p_recent.add_argument("--session-id", default=None, help="optional session id filter")
+    p_recent.add_argument("--domain-id", default=None, help="optional domain focus filter")
+    p_recent.add_argument("--brain-variant", default=None, help="optional brain variant filter")
+    p_recent.add_argument("--specialization", default=None, help="optional specialist filter")
+    p_recent.add_argument("--limit", type=int, default=20, help="maximum recent episodes (1..100)")
+    p_recent.set_defaults(func=_cmd_memory_recent)
 
     p_search = mem_sub.add_parser("search", help="scoped retrieval")
     p_search.add_argument("--query", required=True)
@@ -1389,6 +1444,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--include-knowledge",
         action="store_true",
         help="fuse matching L0 extracted knowledge sections alongside L2 memories",
+    )
+    p_search.add_argument(
+        "--no-recent-l1",
+        action="store_true",
+        help="suppress unreflected L1 working-memory episodes from results",
     )
     p_search.add_argument(
         "--expand-graph",
@@ -2323,6 +2383,8 @@ def _cmd_memory_ingest_event(args: argparse.Namespace) -> int:
         graph=adapters.graph,
         llm=getattr(adapters, "llm", None),
         storage=getattr(adapters, "storage", None),
+        cache=getattr(adapters, "cache", None),
+        events=getattr(adapters, "events", None),
     )
 
     async def _run() -> dict[str, Any]:

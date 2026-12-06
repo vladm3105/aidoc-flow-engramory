@@ -137,6 +137,13 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     ),
                     "default": False,
                 },
+                "include_recent_l1": {
+                    "type": "boolean",
+                    "description": (
+                        "Include matching unreflected L1 working-memory episodes (default true)"
+                    ),
+                    "default": True,
+                },
                 "expand_graph": {
                     "type": "boolean",
                     "description": "Attach connected GraphRAG neighborhood context",
@@ -183,9 +190,52 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                         "Optional non-authoritative hint for distillation type classification"
                     ),
                 },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session identifier for L1 working-memory isolation",
+                },
             },
             "required": ["content"],
         },
+    },
+    {
+        "name": "memory_recent_episodes",
+        "description": (
+            "Read recent unreflected L1 episodes from the Valkey working-memory ring "
+            "(with PostgreSQL cold-cache fallback) inside caller scope."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "description": "Visibility scope (agent, project, domain, space)",
+                    "default": "agent",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session identifier filter",
+                },
+                "domain_id": {
+                    "type": "string",
+                    "description": "Optional department/domain focus filter",
+                },
+                "brain_variant": {
+                    "type": "string",
+                    "description": "Optional brain variant filter",
+                },
+                "specialization": {
+                    "type": "string",
+                    "description": "Optional specialist tag filter",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of recent episodes (1..100)",
+                    "default": 20,
+                },
+            },
+        },
+        "annotations": {"readOnlyHint": True},
     },
     {
         "name": "memory_promote",
@@ -1095,6 +1145,8 @@ class McpServer:
                     extra_mem_kwargs["expand_graph"] = True
                 if arguments.get("include_knowledge"):
                     extra_mem_kwargs["include_knowledge"] = True
+                if arguments.get("include_recent_l1") is not None:
+                    extra_mem_kwargs["include_recent_l1"] = bool(arguments["include_recent_l1"])
                 if arguments.get("domain_id"):
                     extra_mem_kwargs["domain_id"] = str(arguments["domain_id"])
                 if arguments.get("brain_variant"):
@@ -1148,6 +1200,8 @@ class McpServer:
                     add_kwargs["brain_variant"] = str(arguments["brain_variant"])
                 if arguments.get("type_hint") is not None:
                     add_kwargs["type_hint"] = str(arguments["type_hint"])
+                if arguments.get("session_id"):
+                    add_kwargs["session_id"] = str(arguments["session_id"])
                 ep_id = await self._surface.memory_add(
                     call_ctx,
                     content=arguments["content"],
@@ -1155,6 +1209,24 @@ class McpServer:
                     **add_kwargs,
                 )
                 return {"content": [{"type": "text", "text": f"Added episode {ep_id}"}]}
+
+            elif name == "memory_recent_episodes":
+                recent = await self._surface.memory_recent_episodes(
+                    call_ctx,
+                    scope=str(arguments.get("scope", "agent")),
+                    session_id=str(arguments["session_id"])
+                    if arguments.get("session_id")
+                    else None,
+                    domain_id=str(arguments["domain_id"]) if arguments.get("domain_id") else None,
+                    brain_variant=str(arguments["brain_variant"])
+                    if arguments.get("brain_variant")
+                    else None,
+                    specialization=str(arguments["specialization"])
+                    if arguments.get("specialization")
+                    else None,
+                    limit=_coerce_int(arguments.get("limit"), 20, name="limit"),
+                )
+                return {"content": [{"type": "text", "text": json.dumps(recent, indent=2)}]}
 
             elif name == "memory_promote":
                 raw_specs = arguments.get("specializations")

@@ -43,6 +43,32 @@ from engramory.access.authz import (
     TargetScope,
     authorize,
 )
+from engramory.core.memory_cache import (
+    EMBED_TTL_SECONDS,
+    EMBEDDING_DIMS,
+    PROFILE_TTL_SECONDS,
+    SEARCH_TTL_SECONDS,
+    bump_epoch,
+    deserialize_kb_sections,
+    deserialize_kept_rows,
+    deserialize_profile,
+    emb_key,
+    episode_to_l1_record,
+    filter_l1_records,
+    get_or_init_epoch,
+    l0_kb_key,
+    l2_search_key,
+    pack_embedding_f32,
+    profile_key,
+    publish_reflect_wake,
+    purge_agent_l1,
+    push_l1_episode,
+    read_l1_episodes,
+    serialize_kb_sections,
+    serialize_kept_rows,
+    serialize_profile,
+    unpack_embedding_f32,
+)
 from engramory.core.models import (
     MEMORY_TYPES,
     AgentProfile,
@@ -62,7 +88,7 @@ from engramory.core.poisoning_guard import (
     sanitize_portable_value,
 )
 from engramory.core.repository import Repository, StoreUnavailable, normalize_memory_types
-from engramory.ports import GraphPort, LLMPort, StoragePort
+from engramory.ports import CachePort, EventsPort, GraphPort, LLMPort, StoragePort
 
 logger = logging.getLogger(__name__)
 
@@ -262,11 +288,98 @@ class AccessSurface:
         graph: GraphPort | None = None,
         llm: LLMPort | None = None,
         storage: StoragePort | None = None,
+        cache: CachePort | None = None,
+        events: EventsPort | None = None,
     ) -> None:
         self._repo = repository
         self._graph = graph
         self._llm = llm
         self._storage = storage
+        self._cache = cache
+        self._events = events
+
+    async def _embed_query_cached(self, query: str) -> Sequence[float] | None:
+        if self._llm is None or not query or not query.strip():
+            return None
+        model_name = str(
+            getattr(self._llm, "embed_model", None)
+            or getattr(self._llm, "_default_embed_model", None)
+            or "embed"
+        )
+        ck = emb_key(model_name, EMBEDDING_DIMS, query)
+        if self._cache is not None:
+            cached = unpack_embedding_f32(await self._cache.get(key=ck))
+            if cached is not None:
+                return cached
+        try:
+            vecs = await self._llm.embed(texts=[query])
+            if vecs and len(vecs[0]) == EMBEDDING_DIMS:
+                packed = pack_embedding_f32(vecs[0])
+                if self._cache is not None and packed is not None:
+                    await self._cache.set(key=ck, value=packed, ttl_seconds=EMBED_TTL_SECONDS)
+                return vecs[0]
+        except Exception:  # noqa: BLE001  # reason: embedding failure must fall back to lexical/recency retrieval
+            return None
+        return None
+
+    async def _read_l1_filtered(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        project_id: str | None,
+        domain_id: str | None,
+        allowed_scopes: Sequence[str],
+        brain_variant: str | None = None,
+        specialization: str | None = None,
+        session_id: str | None = None,
+        exclude_episode_ids: frozenset[str] = frozenset(),
+        query: str = "",
+        limit: int = 20,
+    ) -> list[tuple[dict[str, Any], float]]:
+        records = await read_l1_episodes(
+            self._cache,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            project_id=project_id,
+            session_id=session_id,
+            limit=max(limit, 50),
+        )
+        has_recent_fn = (
+            isinstance(self._repo, Repository)
+            or "get_recent_unreflected_episodes" in type(self._repo).__dict__
+            or "get_recent_unreflected_episodes" in getattr(self._repo, "__dict__", {})
+        )
+        if not records and has_recent_fn:
+            pg_eps = await self._repo.get_recent_unreflected_episodes(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                project_id=project_id,
+                domain_id=domain_id,
+                scopes=allowed_scopes,
+                brain_variant=brain_variant,
+                specialization=specialization,
+                session_id=session_id,
+                limit=min(100, max(limit, 50)),
+            )
+            records = [
+                episode_to_l1_record(episode_id=str(ep.id), episode=ep)
+                for ep in pg_eps
+                if ep.id is not None
+            ]
+        return filter_l1_records(
+            records,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            project_id=project_id,
+            domain_id=domain_id,
+            allowed_scopes=allowed_scopes,
+            brain_variant=brain_variant,
+            specialization=specialization,
+            session_id=session_id,
+            exclude_episode_ids=exclude_episode_ids,
+            query=query,
+        )[:limit]
 
     async def audit_denial(self, ctx: ActorContext, action: str, reason: str) -> None:
         """Emit an explicit security denial AuditRecord (SPEC-01 / EARS.01.03.b050)."""
@@ -394,88 +507,110 @@ class AccessSurface:
         token_budget: int | None = DEFAULT_TOKEN_BUDGET,
         expand_graph: bool = False,
         include_knowledge: bool = False,
+        include_recent_l1: bool = True,
     ) -> list[MemoryHit]:
-        """Scoped retrieval of distilled memory; every hit is retrieval-logged.
-
-        Results contain ONLY ladder levels the caller holds, up to `scope`;
-        reads are bound to the caller's own project. `token_budget=None`
-        explicitly disables the PRD default cap. When `include_knowledge=True`,
-        matching L0 canonical knowledge sections are fused into the token-budgeted
-        response alongside L2 distilled memories.
-        """
+        """Scoped retrieval of distilled memory + L1 working memory + optional L0 KB."""
         norm_types = normalize_memory_types(memory_types)
         target = TargetScope(tenant_id=tenant_id or ctx.tenant_id, scope=scope)
         await self._decide(ctx, "memory_search", target)
         eff_domain_id = await self._enforce_domain_boundary(ctx, "memory_search", domain_id)
         levels = _granted_levels(scope, ctx.scopes)
-        query_vec: Sequence[float] | None = None
-        if self._llm is not None and query and query.strip():
-            try:
-                vecs = await self._llm.embed(texts=[query])
-                if vecs and len(vecs[0]) == 1536:
-                    query_vec = vecs[0]
-            except Exception:  # noqa: BLE001  # reason: embedding failure must fall back to lexical/recency retrieval
-                query_vec = None
         max_hits = max(1, min(k, MAX_K))
-        repo_query_kwargs: dict[str, Any] = {
-            "tenant_id": target.tenant_id,
-            "agent_id": ctx.agent_id,
-            "project_id": ctx.project_id,
-            "domain_id": eff_domain_id,
-            "k": max_hits,
-            "query": query,
-            "query_vec": query_vec,
-            "scopes": levels,
-            "brain_variant": brain_variant,
-            "specialization": specialization,
-        }
-        if norm_types is not None:
-            repo_query_kwargs["memory_types"] = norm_types
-        has_scored = (
-            isinstance(self._repo, Repository)
-            or "get_memories_scored" in type(self._repo).__dict__
-            or "get_memories_scored" in getattr(self._repo, "__dict__", {})
-        )
-        if has_scored:
-            scored_memories = await self._repo.get_memories_scored(**repo_query_kwargs)
-        else:
-            plain_memories = await self._repo.get_memories(**repo_query_kwargs)
-            scored_memories = [(m, float(m.confidence)) for m in plain_memories]
-        kept: list[tuple[str, str, float, Mapping[str, Any], int, str, float, float]] = []
-        budget = token_budget
-        for memory, relevance in scored_memories:
-            tokens = _token_count(memory.summary)
-            if budget is not None:
-                if tokens > budget:
-                    continue
-                budget -= tokens
-            if memory.id is None:
-                raise RuntimeError("hydrated memory missing id")
-            prov = thaw_mapping(memory.provenance)
-            if expand_graph:
-                neighbors = await self._expand_neighbors_with_fallback(
-                    id=memory.id,
-                    tenant_id=target.tenant_id,
-                    depth=1,
-                    project_id=ctx.project_id,
-                    domain_id=eff_domain_id,
-                    allowed_scopes=levels,
-                )
-                if neighbors:
-                    prov["related_entities"] = [n.get("id") for n in neighbors]
-            rel_val = float(relevance)
-            kept.append(
-                (
-                    memory.id,
-                    memory.summary,
-                    rel_val,
-                    prov,
-                    tokens,
-                    memory.type,
-                    rel_val,
-                    float(memory.confidence),
-                )
+        epoch = await get_or_init_epoch(self._cache, target.tenant_id)
+        l2_ck = (
+            l2_search_key(
+                tenant_id=target.tenant_id,
+                epoch=epoch,
+                agent_id=ctx.agent_id,
+                project_id=ctx.project_id,
+                domain_id=eff_domain_id,
+                scopes=levels,
+                brain_variant=brain_variant,
+                specialization=specialization,
+                memory_types=norm_types,
+                k=max_hits,
+                token_budget=token_budget,
+                expand_graph=expand_graph,
+                query=query,
             )
+            if epoch is not None and self._cache is not None
+            else None
+        )
+        kept = (
+            deserialize_kept_rows(await self._cache.get(key=l2_ck))
+            if (l2_ck is not None and self._cache is not None)
+            else None
+        )
+        query_vec: Sequence[float] | None = None
+        budget = token_budget
+        if kept is None:
+            query_vec = await self._embed_query_cached(query)
+            repo_query_kwargs: dict[str, Any] = {
+                "tenant_id": target.tenant_id,
+                "agent_id": ctx.agent_id,
+                "project_id": ctx.project_id,
+                "domain_id": eff_domain_id,
+                "k": max_hits,
+                "query": query,
+                "query_vec": query_vec,
+                "scopes": levels,
+                "brain_variant": brain_variant,
+                "specialization": specialization,
+            }
+            if norm_types is not None:
+                repo_query_kwargs["memory_types"] = norm_types
+            has_scored = (
+                isinstance(self._repo, Repository)
+                or "get_memories_scored" in type(self._repo).__dict__
+                or "get_memories_scored" in getattr(self._repo, "__dict__", {})
+            )
+            if has_scored:
+                scored_memories = await self._repo.get_memories_scored(**repo_query_kwargs)
+            else:
+                plain_memories = await self._repo.get_memories(**repo_query_kwargs)
+                scored_memories = [(m, float(m.confidence)) for m in plain_memories]
+            kept = []
+            for memory, relevance in scored_memories:
+                tokens = _token_count(memory.summary)
+                if budget is not None:
+                    if tokens > budget:
+                        continue
+                    budget -= tokens
+                if memory.id is None:
+                    raise RuntimeError("hydrated memory missing id")
+                prov = thaw_mapping(memory.provenance)
+                if expand_graph:
+                    neighbors = await self._expand_neighbors_with_fallback(
+                        id=memory.id,
+                        tenant_id=target.tenant_id,
+                        depth=1,
+                        project_id=ctx.project_id,
+                        domain_id=eff_domain_id,
+                        allowed_scopes=levels,
+                    )
+                    if neighbors:
+                        prov["related_entities"] = [n.get("id") for n in neighbors]
+                rel_val = float(relevance)
+                kept.append(
+                    (
+                        memory.id,
+                        memory.summary,
+                        rel_val,
+                        prov,
+                        tokens,
+                        memory.type,
+                        rel_val,
+                        float(memory.confidence),
+                    )
+                )
+            if l2_ck is not None and self._cache is not None:
+                await self._cache.set(
+                    key=l2_ck,
+                    value=serialize_kept_rows(kept),
+                    ttl_seconds=SEARCH_TTL_SECONDS,
+                )
+        elif budget is not None:
+            budget = max(0, budget - sum(int(row[4]) for row in kept))
         retrieval_ids = await self._repo.log_retrievals(
             memory_ids=[m[0] for m in kept],
             tenant_id=target.tenant_id,
@@ -505,6 +640,64 @@ class AccessSurface:
                 conf,
             ), retrieval_id in zip(kept, retrieval_ids, strict=True)
         ]
+        if (
+            include_recent_l1
+            and (norm_types is None or "episodic" in norm_types)
+            and len(hits) < max_hits
+            and (budget is None or budget > 0)
+        ):
+            seen_ep_ids = frozenset(
+                str(h.provenance.get("episode_id"))
+                for h in hits
+                if isinstance(h.provenance, Mapping) and h.provenance.get("episode_id")
+            )
+            l1_matches = await self._read_l1_filtered(
+                tenant_id=target.tenant_id,
+                agent_id=ctx.agent_id,
+                project_id=ctx.project_id,
+                domain_id=eff_domain_id,
+                allowed_scopes=levels,
+                brain_variant=brain_variant,
+                specialization=specialization,
+                exclude_episode_ids=seen_ep_ids,
+                query=query,
+                limit=max_hits - len(hits),
+            )
+            for rec, l1_score in l1_matches:
+                ep_id = str(rec["episode_id"])
+                ep_text = str(rec["content"])
+                tokens = _token_count(ep_text)
+                if budget is not None:
+                    if tokens > budget:
+                        continue
+                    budget -= tokens
+                l1_prov: dict[str, Any] = {
+                    "source": "l1_working_memory",
+                    "episode_id": ep_id,
+                    "kind": str(rec.get("kind") or "note"),
+                    "scope": str(rec.get("scope") or "agent"),
+                }
+                if rec.get("brain_variant"):
+                    l1_prov["brain_variant"] = rec["brain_variant"]
+                if rec.get("specializations"):
+                    l1_prov["specializations"] = list(rec["specializations"])
+                if rec.get("session_id"):
+                    l1_prov["session_id"] = rec["session_id"]
+                hits.append(
+                    MemoryHit(
+                        memory_id=f"ep:{ep_id}",
+                        summary=ep_text,
+                        score=l1_score,
+                        provenance=l1_prov,
+                        retrieval_id=f"ep-ret:{ep_id}",
+                        token_count=tokens,
+                        memory_type="episodic",
+                        relevance_score=l1_score,
+                        confidence=0.5,
+                    )
+                )
+                if len(hits) >= max_hits:
+                    break
         if include_knowledge and len(hits) < max_hits and (budget is None or budget > 0):
             kb_scope = "project" if scope == "agent" and "project" in ctx.scopes else scope
             if kb_scope in ("project", "domain", "space") and kb_scope in ctx.scopes:
@@ -680,6 +873,41 @@ class AccessSurface:
             allowed_scopes=allowed,
         )
 
+    async def memory_recent_episodes(
+        self,
+        ctx: ActorContext,
+        *,
+        scope: str = "agent",
+        session_id: str | None = None,
+        domain_id: str | None = None,
+        brain_variant: str | None = None,
+        specialization: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Return recent unreflected L1 episodes from Valkey ring with PG cold fallback."""
+        await self._decide(
+            ctx,
+            "memory_recent_episodes",
+            TargetScope(tenant_id=ctx.tenant_id, scope=scope),
+        )
+        eff_domain_id = await self._enforce_domain_boundary(
+            ctx, "memory_recent_episodes", domain_id
+        )
+        levels = _granted_levels(scope, ctx.scopes)
+        max_limit = max(1, min(int(limit), MAX_K))
+        matches = await self._read_l1_filtered(
+            tenant_id=ctx.tenant_id,
+            agent_id=ctx.agent_id,
+            project_id=ctx.project_id,
+            domain_id=eff_domain_id,
+            allowed_scopes=levels,
+            brain_variant=brain_variant,
+            specialization=specialization,
+            session_id=session_id,
+            limit=max_limit,
+        )
+        return [rec for rec, _score in matches]
+
     async def memory_add(
         self,
         ctx: ActorContext,
@@ -691,6 +919,7 @@ class AccessSurface:
         specializations: Sequence[str] | None = None,
         brain_variant: str | None = None,
         type_hint: str | None = None,
+        session_id: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> str:
         """Append an episode in the caller's scope (idempotent by content hash)."""
@@ -729,6 +958,9 @@ class AccessSurface:
             merged_meta["brain_variant"] = brain_variant.strip()
         if hint_clean is not None:
             merged_meta["type_hint"] = hint_clean
+        eff_session = session_id.strip() if session_id and session_id.strip() else None
+        if eff_session is not None:
+            merged_meta["session_id"] = eff_session
         try:
             vetted_content = inspect_memory_write(
                 content,
@@ -755,7 +987,20 @@ class AccessSurface:
             kind=kind,
             metadata=merged_meta,
         )
-        return await self._repo.add_episode(episode)
+        ep_id = await self._repo.add_episode(episode)
+        await push_l1_episode(
+            self._cache, episode_id=ep_id, episode=episode, session_id=eff_session
+        )
+        await publish_reflect_wake(
+            self._events,
+            tenant_id=ctx.tenant_id,
+            agent_id=ctx.agent_id,
+            episode_id=ep_id,
+            project_id=ctx.project_id,
+            kind=kind,
+        )
+        await bump_epoch(self._cache, ctx.tenant_id)
+        return ep_id
 
     async def memory_feedback(self, ctx: ActorContext, retrieval_id: str, outcome: str) -> None:
         """Record a retrieval outcome (useful | not_useful | harmful) — enforces ownership
@@ -766,6 +1011,10 @@ class AccessSurface:
         if retrieval_id.startswith("kb-ret:"):
             raise ValidationError(
                 "memory_feedback requires an L2 memory retrieval_id, not a kb_section hit"
+            )
+        if retrieval_id.startswith("ep-ret:"):
+            raise ValidationError(
+                "memory_feedback requires an L2 memory retrieval_id, not an L1 episode hit"
             )
         try:
             await self._repo.record_feedback(
@@ -778,6 +1027,7 @@ class AccessSurface:
         except PermissionError as exc:
             await self.audit_denial(ctx, "memory_feedback", f"out_of_scope: {exc}")
             raise AuthzError(f"memory_feedback: {exc}") from exc
+        await bump_epoch(self._cache, ctx.tenant_id)
 
     async def memory_forget(
         self,
@@ -813,6 +1063,7 @@ class AccessSurface:
         except PermissionError as exc:
             await self.audit_denial(ctx, "memory_forget", f"out_of_scope: {exc}")
             raise AuthzError(f"memory_forget: {exc}") from exc
+        await bump_epoch(self._cache, ctx.tenant_id)
 
     async def memory_supersede(
         self,
@@ -962,6 +1213,7 @@ class AccessSurface:
         except PermissionError as exc:
             await self.audit_denial(ctx, "memory_supersede", f"out_of_scope: {exc}")
             raise AuthzError(f"memory_supersede: {exc}") from exc
+        await bump_epoch(self._cache, ctx.tenant_id)
         return {
             "old_memory_id": old_memory_id,
             "new_memory_id": new_id,
@@ -975,7 +1227,16 @@ class AccessSurface:
         await self._decide(
             ctx, "agent_profile_get", TargetScope(tenant_id=ctx.tenant_id, scope="agent")
         )
-        profile = await self._repo.get_agent_profile(ctx.agent_id, tenant_id=ctx.tenant_id)
+        pk = profile_key(ctx.tenant_id, ctx.agent_id)
+        profile = (
+            deserialize_profile(await self._cache.get(key=pk)) if self._cache is not None else None
+        )
+        if profile is None:
+            profile = await self._repo.get_agent_profile(ctx.agent_id, tenant_id=ctx.tenant_id)
+            if profile is not None and self._cache is not None:
+                await self._cache.set(
+                    key=pk, value=serialize_profile(profile), ttl_seconds=PROFILE_TTL_SECONDS
+                )
         if profile is not None:
             pref_dom = (
                 str(profile.standing_preferences.get("department_focus") or "").strip() or None
@@ -1090,6 +1351,8 @@ class AccessSurface:
             tenant_id=ctx.tenant_id,
         )
         await self._repo.upsert_agent_profile(updated)
+        if self._cache is not None:
+            await self._cache.delete(key=profile_key(ctx.tenant_id, ctx.agent_id))
         return updated
 
     async def agent_roster_list(
@@ -1528,6 +1791,7 @@ class AccessSurface:
             embedding=vec,
             copy_embedding_from_id=memory_id if vec is None else None,
         )
+        await bump_epoch(self._cache, ctx.tenant_id)
         result: dict[str, Any] = {
             "promoted_memory_id": promoted_id,
             "source_memory_id": memory_id,
@@ -2146,6 +2410,9 @@ class AccessSurface:
                 mid = await self._repo.upsert_memory(mem, embedding=vec_cand)
                 inserted_ids.append(mid)
         memory_ids = [*existing_ids, *inserted_ids]
+        if self._cache is not None:
+            await self._cache.delete(key=profile_key(ctx.tenant_id, ctx.agent_id))
+        await bump_epoch(self._cache, ctx.tenant_id)
 
         return {
             "agent_id": ctx.agent_id,
@@ -2296,6 +2563,15 @@ class AccessSurface:
             purge_episodes=purge_episodes,
             retire_memories=retire_memories,
         )
+        await purge_agent_l1(
+            self._cache,
+            tenant_id=ctx.tenant_id,
+            agent_id=offboard_agent,
+            project_id=ctx.project_id,
+        )
+        if self._cache is not None:
+            await self._cache.delete(key=profile_key(ctx.tenant_id, offboard_agent))
+        await bump_epoch(self._cache, ctx.tenant_id)
         return {
             "agent_id": offboard_agent,
             "tenant_id": ctx.tenant_id,
@@ -2379,6 +2655,18 @@ class AccessSurface:
             )
             raise GovernedWriteRejected(str(exc)) from exc
         ep_id = await self._repo.add_episode(ep)
+        raw_session = ev.payload.get("session_id") if isinstance(ev.payload, Mapping) else None
+        ev_session = str(raw_session).strip() if raw_session else None
+        await push_l1_episode(self._cache, episode_id=ep_id, episode=ep, session_id=ev_session)
+        await publish_reflect_wake(
+            self._events,
+            tenant_id=ctx.tenant_id,
+            agent_id=ep.agent_id,
+            episode_id=ep_id,
+            project_id=ep.project_id,
+            kind=ev.kind,
+        )
+        await bump_epoch(self._cache, ctx.tenant_id)
         return {
             "episode_id": ep_id,
             "event_id": ev.event_id,
@@ -2502,7 +2790,9 @@ class AccessSurface:
             media_metadata=media_metadata or {},
         )
         try:
-            return await self._repo.upsert_kb_section(section)
+            sec_id = await self._repo.upsert_kb_section(section)
+            await bump_epoch(self._cache, ctx.tenant_id)
+            return sec_id
         except ValidationError as exc:
             await self._repo.record_audit(
                 tenant_id=ctx.tenant_id,
@@ -2629,6 +2919,7 @@ class AccessSurface:
             except Exception as exc:  # noqa: BLE001  # reason: offline/degraded LLM must not fail canonical section ingestion
                 logger.debug("Skipping section embedding in knowledge_ingest_batch: %s", exc)
 
+        await bump_epoch(self._cache, ctx.tenant_id)
         return ids
 
     async def knowledge_search(
@@ -2650,14 +2941,35 @@ class AccessSurface:
             ctx, "knowledge_search", TargetScope(tenant_id=ctx.tenant_id, scope=eff_scope)
         )
         eff_domain_id = await self._enforce_domain_boundary(ctx, "knowledge_search", domain_id)
+        max_limit = max(1, min(limit, MAX_K))
+        safe_depth = max(1, min(graph_depth, 6))
+        epoch = await get_or_init_epoch(self._cache, ctx.tenant_id)
+        l0_ck = (
+            l0_kb_key(
+                tenant_id=ctx.tenant_id,
+                epoch=epoch,
+                agent_id=ctx.agent_id,
+                project_id=ctx.project_id,
+                domain_id=eff_domain_id,
+                scope=scope,
+                allowed_scopes=sorted(ctx.scopes),
+                modality=modality,
+                expand_graph=expand_graph,
+                graph_depth=safe_depth,
+                limit=max_limit,
+                query=query,
+            )
+            if query_vec is None and epoch is not None and self._cache is not None
+            else None
+        )
+        if l0_ck is not None and self._cache is not None:
+            cached_kb = deserialize_kb_sections(await self._cache.get(key=l0_ck))
+            if cached_kb is not None:
+                return cached_kb
+
         eff_vec = query_vec
-        if eff_vec is None and self._llm is not None and query and query.strip():
-            try:
-                vecs = await self._llm.embed(texts=[query])
-                if vecs and len(vecs[0]) == 1536:
-                    eff_vec = vecs[0]
-            except Exception:  # noqa: BLE001  # reason: fallback to lexical search when embedding endpoint is unreachable
-                eff_vec = None
+        if eff_vec is None:
+            eff_vec = await self._embed_query_cached(query)
 
         search_kwargs: dict[str, Any] = {
             "tenant_id": ctx.tenant_id,
@@ -2667,16 +2979,21 @@ class AccessSurface:
             "query_vec": eff_vec,
             "scope": scope,
             "allowed_scopes": sorted(ctx.scopes),
-            "limit": max(1, min(limit, MAX_K)),
+            "limit": max_limit,
         }
         if modality is not None:
             search_kwargs["modality"] = modality
         results = await self._repo.search_kb_sections(query, **search_kwargs)
         if not expand_graph or not results:
+            if l0_ck is not None and self._cache is not None:
+                await self._cache.set(
+                    key=l0_ck,
+                    value=serialize_kb_sections(results),
+                    ttl_seconds=SEARCH_TTL_SECONDS,
+                )
             return results
 
         eff_project_id = ctx.project_id if eff_scope in ("agent", "project") else None
-        safe_depth = max(1, min(graph_depth, 6))
         enriched: list[KBSection] = []
         for sec in results:
             seed_ids: list[str] = [sec.doc_id]
@@ -2709,6 +3026,12 @@ class AccessSurface:
                 enriched.append(dataclasses.replace(sec, media_metadata=new_meta))
             else:
                 enriched.append(sec)
+        if l0_ck is not None and self._cache is not None:
+            await self._cache.set(
+                key=l0_ck,
+                value=serialize_kb_sections(enriched),
+                ttl_seconds=SEARCH_TTL_SECONDS,
+            )
         return enriched
 
     async def blob_put(
@@ -2916,7 +3239,7 @@ class AccessSurface:
             router=router,
         )
         try:
-            return await core.ingest_documents_batch(
+            ingest_res = await core.ingest_documents_batch(
                 confined_paths,
                 tenant_id=ctx.tenant_id,
                 project_id=ctx.project_id,
@@ -2929,6 +3252,8 @@ class AccessSurface:
                 ingest_runbooks=False,
                 repo_root=confined_root,
             )
+            await bump_epoch(self._cache, ctx.tenant_id)
+            return ingest_res
         except MemoryPoisoningError as exc:
             await self._repo.record_audit(
                 tenant_id=ctx.tenant_id,
@@ -2992,6 +3317,7 @@ class AccessSurface:
             storage=self._storage,
             graph=self._graph,
         )
+        await bump_epoch(self._cache, ctx.tenant_id)
         return {
             "success": sync_res.success,
             "base_sha": sync_res.base_sha,
@@ -3078,6 +3404,7 @@ class AccessSurface:
                 project_id=eff_proj,
                 reconcile=reconcile,
             )
+        await bump_epoch(self._cache, ctx.tenant_id)
         return {
             "status": "ok",
             "sdd_root": str(confined_sdd),
@@ -3141,7 +3468,7 @@ class AccessSurface:
             graph=self._graph,
         )
         try:
-            return await core.ingest_media_file(
+            media_res = await core.ingest_media_file(
                 confined_p,
                 tenant_id=ctx.tenant_id,
                 project_id=ctx.project_id,
@@ -3153,6 +3480,8 @@ class AccessSurface:
                 project_graph=project_graph,
                 repo_root=allowed_root,
             )
+            await bump_epoch(self._cache, ctx.tenant_id)
+            return media_res
         except MemoryPoisoningError as exc:
             await self._repo.record_audit(
                 tenant_id=ctx.tenant_id,
@@ -3329,6 +3658,7 @@ class AccessSurface:
         step_count = await self._repo.upsert_kb_runbook_steps(
             ctx.tenant_id, locked_doc.doc_id, vetted_steps
         )
+        await bump_epoch(self._cache, ctx.tenant_id)
         return {
             "status": "ok",
             "doc_id": locked_doc.doc_id,

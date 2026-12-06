@@ -15,10 +15,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from engramory.core.memory_cache import bump_epoch, purge_agent_l1
 from engramory.core.models import MEMORY_TYPES, AgentProfile, Episode, Memory, thaw_mapping
 from engramory.core.poisoning_guard import MemoryPoisoningError, inspect_memory_write
 from engramory.core.repository import Repository
-from engramory.ports import LLMPort, VectorPort
+from engramory.ports import CachePort, LLMPort, VectorPort
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +200,7 @@ async def consolidate(
     scope: str | None = None,
     expire_below_confidence: float = 0.2,
     min_age_days: int = 30,
+    cache: CachePort | None = None,
 ) -> ConsolidationStats:
     """Merge duplicate memories and expire stale low-confidence memories."""
     fn = getattr(repo, "consolidate_memories", None)
@@ -215,12 +217,16 @@ async def consolidate(
     )
     if not isinstance(res, Mapping):
         return ConsolidationStats(tenant_id=tenant_id, agent_id=agent_id)
+    merged_count = int(res.get("merged", 0) or 0)
+    expired_count = int(res.get("expired", 0) or 0)
+    if cache is not None and (merged_count > 0 or expired_count > 0):
+        await bump_epoch(cache, tenant_id)
     raw_run = res.get("run_id")
     return ConsolidationStats(
         tenant_id=tenant_id,
         agent_id=agent_id,
-        merged=int(res.get("merged", 0) or 0),
-        expired=int(res.get("expired", 0) or 0),
+        merged=merged_count,
+        expired=expired_count,
         run_id=str(raw_run) if raw_run is not None else None,
     )
 
@@ -232,6 +238,7 @@ async def reflect(
     agent_id: str,
     llm: LLMPort | None = None,
     vector: VectorPort | None = None,
+    cache: CachePort | None = None,
     batch_size: int = 32,
     brain_variant: str | None = None,
     distiller_model: str | None = None,
@@ -411,6 +418,11 @@ async def reflect(
                 )
 
             created += 1
+
+    if created > 0 and cache is not None:
+        await bump_epoch(cache, tenant_id)
+        for pid in {ep.project_id for ep in episodes}:
+            await purge_agent_l1(cache, tenant_id=tenant_id, agent_id=agent_id, project_id=pid)
 
     return created
 

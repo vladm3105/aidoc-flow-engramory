@@ -70,6 +70,9 @@ dependencies:
     - name: "httpx"
       version_constraint: ">=0.27.0"
       approved_features: []
+    - name: "redis"
+      version_constraint: ">=5.2.0"
+      approved_features: []
     - name: "pyyaml"
       version_constraint: ">=6.0"
       approved_features: []
