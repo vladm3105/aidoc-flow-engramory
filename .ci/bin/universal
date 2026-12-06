@@ -88,17 +88,129 @@ case $check in
 
   workflows)
     list '.github/workflows/*.yml' '.github/workflows/*.yaml'
-    [[ ${#FILES[@]} -gt 0 ]] || na "no GitHub workflows"
-    need actionlint
+    GH_FILES=("${FILES[@]}")
+    list '.gitea/workflows/*.yml' '.gitea/workflows/*.yaml'
+    GT_FILES=("${FILES[@]}")
+    ALL_WF_FILES=("${GH_FILES[@]}" "${GT_FILES[@]}")
+    [[ ${#ALL_WF_FILES[@]} -gt 0 ]] || na "no workflows"
     rc=0
-    actionlint -no-color "${FILES[@]}" || rc=1
-    # Self-hosted runners only (#49): a GitHub-hosted image in runs-on (or a runner_labels
-    # default) fails the check.
-    hosted=$(grep -nE '^[[:space:]]*(runs-on:|default:).*\b(ubuntu|windows|macos)-[a-z0-9.]+' "${FILES[@]}" || true)
-    if [[ -n $hosted ]]; then
-      echo "workflows: GitHub-hosted runner image (self-hosted runners only):"
-      echo "$hosted" | sed 's/^/  /'
-      echo "  Use the self-hosted labels, e.g. runs-on: [self-hosted, ci, ephemeral]."
+    if [[ ${#GH_FILES[@]} -gt 0 ]]; then
+      need actionlint
+      actionlint -no-color "${GH_FILES[@]}" || rc=1
+    fi
+    # Self-hosted runners only (#49 / PLAN-063): Python YAML AST guard across BOTH
+    # .github/workflows and .gitea/workflows. Allows ubuntu-latest strictly for the
+    # lightweight control-plane jobs (auto-merge & verify-source) with zero uses: and zero secrets.*.
+    need python3
+    py_bin=python3
+    if ! "$py_bin" -c 'import yaml' >/dev/null 2>&1; then
+      if [[ -x "$root/.venv/bin/python" ]] && "$root/.venv/bin/python" -c 'import yaml' >/dev/null 2>&1; then
+        py_bin="$root/.venv/bin/python"
+      elif [[ -x /usr/bin/python3 ]] && /usr/bin/python3 -c 'import yaml' >/dev/null 2>&1; then
+        py_bin=/usr/bin/python3
+      else
+        echo "workflows: python3 with PyYAML is required for workflow AST verification" >&2
+        exit 1
+      fi
+    fi
+    if ! PROMOTION_FORGE="$(ci_config PROMOTION_FORGE "")" "$py_bin" - "${ALL_WF_FILES[@]}" <<'PY_WF_EOF'; then
+import os
+import re
+import sys
+import yaml
+
+HOSTED_RE = re.compile(r"\b(?:ubuntu|windows|macos)-[a-z0-9.-]+", re.IGNORECASE)
+EXPR_SPAN_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+SECRET_WORD_RE = re.compile(r"\bsecrets\b", re.IGNORECASE)
+ALLOWLIST = {
+    (".github/workflows/auto-merge.yml", "auto-merge"),
+    (".github/workflows/branch-promotion.yml", "verify-source"),
+} if os.environ.get("PROMOTION_FORGE", "").strip() == "github" else set()
+
+def extract_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from extract_strings(item)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            yield from extract_strings(val)
+
+def has_secret_expr(text):
+    return any(SECRET_WORD_RE.search(m.group(1)) for m in EXPR_SPAN_RE.finditer(text))
+
+errors = []
+for wf_path in sys.argv[1:]:
+    rel = wf_path[2:] if wf_path.startswith("./") else wf_path
+    try:
+        with open(wf_path, encoding="utf-8") as fh:
+            doc = yaml.safe_load(fh)
+    except Exception as exc:
+        errors.append(f"{rel}: failed to parse YAML: {exc}")
+        continue
+    if not isinstance(doc, dict):
+        continue
+
+    on_block = doc.get("on") if "on" in doc else doc.get(True)
+    if isinstance(on_block, dict):
+        for trig in ("workflow_call", "workflow_dispatch"):
+            trig_cfg = on_block.get(trig)
+            if isinstance(trig_cfg, dict) and isinstance(trig_cfg.get("inputs"), dict):
+                for inp_name, inp_cfg in trig_cfg["inputs"].items():
+                    if isinstance(inp_cfg, dict):
+                        default_val = inp_cfg.get("default")
+                        if isinstance(default_val, str) and HOSTED_RE.search(default_val):
+                            errors.append(
+                                f"{rel} (input '{inp_name}'): GitHub-hosted runner image '{default_val}' in default"
+                            )
+
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        continue
+    for job_id, job_def in jobs.items():
+        if not isinstance(job_def, dict):
+            continue
+        runs_on = job_def.get("runs-on")
+        hosted_labels = [s for s in extract_strings(runs_on) if HOSTED_RE.search(s)]
+        if not hosted_labels:
+            continue
+        if (rel, str(job_id)) not in ALLOWLIST:
+            errors.append(
+                f"{rel} (job '{job_id}'): GitHub-hosted runner image {hosted_labels[0]!r} is not allowlisted"
+            )
+            continue
+        if runs_on != "ubuntu-latest":
+            errors.append(
+                f"{rel} (job '{job_id}'): GitHub-hosted runner image {runs_on!r} must be exact 'ubuntu-latest'"
+            )
+            continue
+        for idx, step in enumerate(job_def.get("steps") or [], start=1):
+            if isinstance(step, dict) and "uses" in step:
+                errors.append(
+                    f"{rel} (job '{job_id}', step {idx}): ubuntu-latest allowlisted job forbids 'uses:' ({step.get('uses')})"
+                )
+        for text in extract_strings(job_def):
+            if has_secret_expr(text):
+                errors.append(
+                    f"{rel} (job '{job_id}'): ubuntu-latest allowlisted job forbids 'secrets.*' references"
+                )
+                break
+        if isinstance(doc.get("env"), dict):
+            for text in extract_strings(doc["env"]):
+                if has_secret_expr(text):
+                    errors.append(
+                        f"{rel} (workflow env): ubuntu-latest workflow forbids top-level 'secrets.*' references"
+                    )
+                    break
+
+if errors:
+    print("workflows: GitHub-hosted runner image (self-hosted runners only):")
+    for err in errors:
+        print(f"  {err}")
+    print("  Use self-hosted labels (e.g. runs-on: [self-hosted, ci, ephemeral]). Only auto-merge and verify-source may use ubuntu-latest with zero uses: and zero secrets.*.")
+    sys.exit(1)
+PY_WF_EOF
       rc=1
     fi
     # Anti-deadlock invariant: workflows providing REQUIRED checks must trigger on every event —

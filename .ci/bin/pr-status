@@ -99,14 +99,27 @@ while true; do
     method=$(ci_config AUTO_MERGE_METHOD squash)
     case $method in squash|merge|rebase) ;; *) echo "pr-status: AUTO_MERGE_METHOD must be squash, merge or rebase (got: $method)" >&2; exit 3 ;; esac
     if [[ $(ci_forge) == gitea ]]; then  # no schedule-while-pending: merge on observed green
-      promo_cfg=$(ci_list PROMOTION_BRANCHES "")
-      req_ctxs=(signoff)
-      [[ $(ci_config REVIEW off) == required ]] && req_ctxs+=(review)
-      [[ -n $promo_cfg && $(ci_config INTEGRATION_SOURCE_CHECK 1) != 0 ]] && req_ctxs+=(verify-integration-source)
-      for _ec in $(ci_list RULESET_EXTRA_CHECKS ""); do
-        _ec=${_ec#!}
-        [[ -n $_ec && " ${req_ctxs[*]} " != *" $_ec "* ]] && req_ctxs+=("$_ec")
-      done
+      promo_cfg=" $(ci_list PROMOTION_BRANCHES "") "
+      is_promo=0
+      [[ -n $base_ref && $promo_cfg == *" $base_ref "* ]] && is_promo=1
+      if [[ $is_promo == 1 ]]; then
+        method="merge"
+        req_ctxs=()
+        for _rc in $(ci_config PROMOTION_REQUIRED_CHECKS verify); do
+          [[ -n $_rc && " ${req_ctxs[*]} " != *" $_rc "* ]] && req_ctxs+=("$_rc")
+        done
+        if [[ $(ci_config PROMOTION_SOURCE_CHECK 1) != 0 && " ${req_ctxs[*]} " != *" verify-source "* ]]; then
+          req_ctxs+=(verify-source)
+        fi
+      else
+        req_ctxs=(signoff)
+        [[ $(ci_config REVIEW off) == required ]] && req_ctxs+=(review)
+        [[ -n ${promo_cfg// /} && $(ci_config INTEGRATION_SOURCE_CHECK 1) != 0 ]] && req_ctxs+=(verify-integration-source)
+        for _ec in $(ci_list RULESET_EXTRA_CHECKS ""); do
+          _ec=${_ec#!}
+          [[ -n $_ec && " ${req_ctxs[*]} " != *" $_ec "* ]] && req_ctxs+=("$_ec")
+        done
+      fi
       gst=success
       _miss_cnt=0
       for _ctx in "${req_ctxs[@]}"; do
@@ -129,8 +142,14 @@ while true; do
       [[ $_comb == failure ]] && gst=failure
       case $gst in
         success)
-          forge_merge_now "$num" "$method" \
+          keep_flag=""
+          [[ $is_promo == 1 ]] && keep_flag="keep"
+          forge_merge_now "$num" "$method" "$keep_flag" \
             || { echo "pr-status: merge-now failed for PR #$num" >&2; exit 3; }
+          if [[ $is_promo == 1 ]]; then
+            say "pr-status: promotion PR #$num green — merged (--$method)"
+            exit 0
+          fi
           # Attest merge commit on Gitea so the integration branch directly carries statuses
           repo=$(forge_repo 2>/dev/null || true)
           [[ -n ${FORGE_STUB_ATTEST_REPO_FAIL:-} ]] && repo=""

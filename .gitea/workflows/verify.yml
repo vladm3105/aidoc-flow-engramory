@@ -89,11 +89,15 @@ jobs:
           exit 0
 
   verify:
-    runs-on: [self-hosted, ci, ephemeral]
-    timeout-minutes: 30
+    runs-on: [self-hosted, ci, ephemeral]  # self-hosted only; install.sh --runner sets the labels
+    timeout-minutes: 60
+    outputs:
+      reuse_hit: ${{ steps.reuse.outputs.hit }}
+      reused_sha: ${{ steps.reuse.outputs.reused_sha }}
     env:
       GITLEAKS_LOG_OPTS: "--all"      # full-history secret scan on the server
       CI_ROUTING: "off"               # server always runs every check (no change-impact skipping)
+      CI_JOBS: "6"                    # cap concurrent checks alongside bounded pytest-xdist workers
       CI_TAIL: "200"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -106,20 +110,43 @@ jobs:
         name: Reuse an identical, already verified tree
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_REF: ${{ github.base_ref || github.event.pull_request.base.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          VARS_PUBKEY: ${{ vars.VERIFY_ATTESTATION_PUBKEY }}
+          VARS_KEY_ID: ${{ vars.VERIFY_ATTESTATION_KEY_ID }}
         run: |
           hit=false
+          reused_sha=""
+          if [ -z "$BASE_REF" ]; then
+            if [ "$REF_TYPE" = "branch" ] && [ -n "$REF_NAME" ]; then
+              BASE_REF="$REF_NAME"
+            else
+              for cand_ref in main staging dev; do
+                if git ls-remote --exit-code origin "refs/heads/${cand_ref}" >/dev/null 2>&1; then
+                  BASE_REF="$cand_ref"
+                  break
+                fi
+              done
+            fi
+          fi
+          if [ -n "$BASE_REF" ]; then
+            git fetch --quiet origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" 2>/dev/null || true
+          fi
           if [ -n "$BASE_REF" ] && git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
             trusted_helper="$(git show "origin/$BASE_REF:.ci/bin/verify-reuse" 2>/dev/null || true)"
             if [ -n "$trusted_helper" ] \
                && [ "$(git rev-parse "HEAD^{tree}")" = "$(git rev-parse "$HEAD_SHA^{tree}")" ] \
-               && parent=$(printf '%s' "$trusted_helper" | bash -s -- "$HEAD_SHA"); then
+               && parent=$(BASE_REF="$BASE_REF" bash -s -- "$HEAD_SHA" <<<"$trusted_helper"); then
               hit=true
+              reused_sha="$parent"
               echo "verify: tree of ${HEAD_SHA:0:12} already verified on ${parent:0:12}; reusing that result"
             fi
           fi
           echo "hit=$hit" >> "$GITHUB_OUTPUT"
+          echo "reused_sha=$reused_sha" >> "$GITHUB_OUTPUT"
       - if: steps.reuse.outputs.hit != 'true'
         uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c  # v4.3.0
       - if: steps.reuse.outputs.hit != 'true'
@@ -135,7 +162,7 @@ jobs:
           name: ci-results-${{ github.sha }}
           path: .ci-out/
           retention-days: 90
-      - name: Attest verify (Gitea)
+      - name: Report verify success (Gitea)
         env:
           TOKEN: ${{ github.token }}
           PR_SHA: ${{ github.event.pull_request.head.sha }}
@@ -176,6 +203,121 @@ jobs:
       #   uses: SonarSource/sonarqube-scan-action@v5
       #   env:
       #     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  attest:
+    needs: [verify]
+    if: success() && github.event_name != 'pull_request' && github.ref_type == 'branch' && (github.ref_name == 'dev' || github.ref_name == 'staging' || github.ref_name == 'main')
+    runs-on: [self-hosted, ci, ephemeral]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Emit Gitea Ed25519 verify attestation
+        env:
+          TOKEN: ${{ github.token }}
+          FALLBACK_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+          REF_NAME: ${{ github.ref_name }}
+          REUSE_HIT: ${{ needs.verify.outputs.reuse_hit }}
+          REUSED_SHA: ${{ needs.verify.outputs.reused_sha }}
+          VERIFY_ATTESTATION_PRIVATE_KEY: ${{ secrets.VERIFY_ATTESTATION_PRIVATE_KEY }}
+          ATTEST_KEY_ID: ${{ vars.VERIFY_ATTESTATION_KEY_ID }}
+        run: |
+          cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/curl-attest.XXXXXX")
+          trap 'rm -f "$cfg"' EXIT
+          chmod 0600 "$cfg"
+          printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$cfg"
+          parse_cfg() { sed -n "s/^[[:space:]]*${1}=//p" .ci-config 2>/dev/null | head -n1 | tr -d '\r"' | tr -d "'"; }
+          BASE_CFG=$(parse_cfg BASE_BRANCH); BASE_CFG="${BASE_CFG:-dev}"
+          PROMO_CFG=$(parse_cfg PROMOTION_BRANCHES)
+          REVIEW_CFG=$(parse_cfg REVIEW); REVIEW_CFG="${REVIEW_CFG:-off}"
+          CFG_KEY_ID=$(parse_cfg VERIFY_ATTESTATION_KEY_ID)
+          TREE_SHA="$(git rev-parse "${FALLBACK_SHA}^{tree}")"
+          git fetch origin +refs/notes/gitea-verify:refs/notes/gitea-verify 2>/dev/null || true
+          if git notes --ref=refs/notes/gitea-verify show "$FALLBACK_SHA" >/dev/null 2>&1; then
+            echo "verify: preserving existing Ed25519 attestation for ${FALLBACK_SHA:0:12}"
+          elif [ -z "${VERIFY_ATTESTATION_PRIVATE_KEY:-}" ]; then
+            if [ -n "$PROMO_CFG" ] && [ "$REF_NAME" = "$BASE_CFG" ]; then
+              echo "::error::VERIFY_ATTESTATION_PRIVATE_KEY secret is required on ${BASE_CFG} when PROMOTION_BRANCHES='${PROMO_CFG}'" >&2
+              exit 1
+            fi
+            echo "::notice::VERIFY_ATTESTATION_PRIVATE_KEY not configured; skipping Ed25519 note emission"
+          else
+            KEY_ID="${CFG_KEY_ID:-${ATTEST_KEY_ID:-aiops-gitea-verify-v1}}"
+            VERIFIER=".ci/bin/verify-gitea-attestation"
+            [ -x "$VERIFIER" ] || { echo "::error::Missing $VERIFIER" >&2; exit 1; }
+            read_statuses() {
+              local sha_arg="$1" out="" attempt
+              for attempt in 1 2 3; do
+                if out=$(curl -fsS -m 30 --config "$cfg" "${SERVER}/api/v1/repos/${REPO}/commits/${sha_arg}/statuses?limit=50"); then
+                  printf '%s' "$out"
+                  return 0
+                fi
+                echo "::warning::read_statuses retry ${attempt}/3 for ${sha_arg}" >&2
+                sleep 2
+              done
+              echo "::error::Failed reading Gitea commit statuses for ${sha_arg}" >&2
+              return 1
+            }
+            extract_ctx() {
+              local sjson="$1" ctx="$2"
+              STATUSES_JSON="$sjson" CTX="$ctx" node -e '
+                const arr = JSON.parse(process.env.STATUSES_JSON || "[]");
+                const list = Array.isArray(arr) ? arr : (Array.isArray(arr.statuses) ? arr.statuses : []);
+                list.sort((a, b) => (a.id || 0) - (b.id || 0));
+                const m = list.filter(x => x.context === process.env.CTX).pop();
+                process.stdout.write(m ? (m.status || m.state || "absent") : "absent");
+              '
+            }
+            SIGNOFF_STATE="absent"
+            REVIEW_STATE="absent"
+            if [ "$REUSE_HIT" = "true" ] && [ -n "${REUSED_SHA:-}" ]; then
+              reused_note=$(git notes --ref=refs/notes/gitea-verify show "$REUSED_SHA" 2>/dev/null || true)
+              if [ -n "$reused_note" ]; then
+                SIGNOFF_STATE=$(REUSED_NOTE="$reused_note" node -e 'const j=JSON.parse(process.env.REUSED_NOTE||"{}"); process.stdout.write((j.payload&&j.payload.signoff)||"absent");' 2>/dev/null || echo "absent")
+                REVIEW_STATE=$(REUSED_NOTE="$reused_note" node -e 'const j=JSON.parse(process.env.REUSED_NOTE||"{}"); process.stdout.write((j.payload&&j.payload.review)||"absent");' 2>/dev/null || echo "absent")
+              fi
+            fi
+            if [ "$SIGNOFF_STATE" = "absent" ] || { [ "$REVIEW_CFG" = "required" ] && [ "$REVIEW_STATE" = "absent" ]; }; then
+              STATUSES_JSON=$(read_statuses "$FALLBACK_SHA")
+              [ "$SIGNOFF_STATE" = "absent" ] && SIGNOFF_STATE=$(extract_ctx "$STATUSES_JSON" signoff)
+              [ "$REVIEW_STATE" = "absent" ] && REVIEW_STATE=$(extract_ctx "$STATUSES_JSON" review)
+              if [ "$SIGNOFF_STATE" = "absent" ] || { [ "$REVIEW_CFG" = "required" ] && [ "$REVIEW_STATE" = "absent" ]; }; then
+                p2=$(git rev-list --parents -n1 "$FALLBACK_SHA" | cut -s -d' ' -f3)
+                if [ -n "$p2" ]; then
+                  p2_json=$(read_statuses "$p2")
+                  [ "$SIGNOFF_STATE" = "absent" ] && SIGNOFF_STATE=$(extract_ctx "$p2_json" signoff)
+                  [ "$REVIEW_STATE" = "absent" ] && REVIEW_STATE=$(extract_ctx "$p2_json" review)
+                fi
+              fi
+            fi
+            if [ "$REVIEW_CFG" != "required" ] && [ "$REVIEW_STATE" = "absent" ]; then
+              REVIEW_STATE="exempt"
+            fi
+            ATT_JSON=$("$VERIFIER" --sign \
+              --private-key-env VERIFY_ATTESTATION_PRIVATE_KEY \
+              --key-id "$KEY_ID" \
+              --repo "$REPO" \
+              --commit-sha "$FALLBACK_SHA" \
+              --tree-sha "$TREE_SHA" \
+              --signoff "$SIGNOFF_STATE" \
+              --review "$REVIEW_STATE")
+            pushed=0
+            for attempt in 1 2 3 4 5; do
+              git fetch origin +refs/notes/gitea-verify:refs/notes/gitea-verify 2>/dev/null || true
+              git -c user.name="gitea-actions" -c user.email="actions@aiops-flow.io" \
+                notes --ref=refs/notes/gitea-verify add -f -m "$ATT_JSON" "$FALLBACK_SHA"
+              if git push origin refs/notes/gitea-verify; then
+                pushed=1
+                break
+              fi
+              echo "::warning::git push refs/notes/gitea-verify retry attempt ${attempt}/5"
+              sleep 2
+            done
+            [ "$pushed" -eq 1 ] || { echo "::error::Failed pushing refs/notes/gitea-verify after 5 attempts" >&2; exit 1; }
+          fi
 
   deploy:
     if: startsWith(github.ref, 'refs/tags/v')

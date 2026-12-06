@@ -64,7 +64,7 @@ tasks:
     cmds: ['{{.RUN}} --route --label ci {{.ALL_CHECKS}}']
 
   ci-full:
-    desc: Full gate without cache (used by ship and server-side verify)
+    desc: Full gate (tree-SHA dedup honored when CI_TREE_CACHE=1; clear --no-tree-cache in server verify)
     cmds: ['{{.RUN}} --force --route --label ci-full {{.ALL_CHECKS}}']
 
   audit:

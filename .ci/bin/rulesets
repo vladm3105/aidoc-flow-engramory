@@ -61,9 +61,11 @@ papprovals=$(ci_config PROMOTION_APPROVALS 0)
 # --- producer guard: every required check needs a local producer ----------------------
 # Job ids are the keys at the FIRST indent level under `jobs:` (any width —
 # YAML indentation is a style choice, not always two spaces).
-# Split forge (#48): the Gitea side reads .gitea/workflows (Gitea ignores .github/ once it exists).
+# Gitea ignores .github/ when .gitea/ exists; in Gitea-primary or integration scope use .gitea/workflows.
 wfdir=.github/workflows
-[[ ${RULESETS_SCOPE:-all} == integration && -d .gitea/workflows ]] && wfdir=.gitea/workflows
+if [[ -d .gitea/workflows && ( $(ci_forge) == gitea || ${RULESETS_SCOPE:-all} == integration ) ]]; then
+  wfdir=.gitea/workflows
+fi
 producers=" signoff review $(awk 'FNR==1{j=0} /^jobs:/{j=1;ind=-1;next} j&&/^[^[:space:]#]/{j=0} j&&/^ +[A-Za-z0-9_.-]+:/{match($0,/^ +/); n=RLENGTH; if(ind<0) ind=n; if(n==ind){id=$1;sub(/:$/,"",id);print id}}' "$wfdir"/*.yml "$wfdir"/*.yaml 2>/dev/null | sort -u | tr '\n' ' ' || true) "
 unproduced=(); _out=""
 verify_producers() { # $1 = raw checks; sets _out (stripped), appends to unproduced
@@ -88,7 +90,8 @@ fi
 # workflow; requiring its job makes the policy a gate instead of advice. Guard-enforced
 # like any other check (fail closed when the workflow is missing); PROMOTION_SOURCE_CHECK=0
 # opts out. Space-free job id: the required-checks pipeline is space-delimited.
-if [[ -n $promotions && $(ci_config PROMOTION_SOURCE_CHECK 1) != 0 && ${RULESETS_SCOPE:-all} != integration ]]; then
+if [[ -n $promotions && $(ci_config PROMOTION_SOURCE_CHECK 1) != 0 && ${RULESETS_SCOPE:-all} != integration \
+      && " $promo_checked " != *" verify-source "* ]]; then
   verify_producers "verify-source"; promo_checked+=$_out
 fi
 
@@ -179,6 +182,8 @@ if [[ $(ci_forge) == gitea ]]; then
       ctx=$(printf '%s\n' $contexts | sed '/^$/d' | jq -R . | jq -sc .)
       protections+=("$(jq -n --arg b "$b" --argjson ctx "$ctx" '
         {branch_name: $b, rule_name: $b, enable_push: false,
+         enable_push_whitelist: false, push_whitelist_usernames: [],
+         enable_merge_whitelist: false, merge_whitelist_usernames: [],
          enable_force_push: false, enable_bypass_allowlist: false,
          required_approvals: 0, enable_approvals_whitelist: false,
          dismiss_stale_approvals: false,
@@ -190,6 +195,8 @@ if [[ $(ci_forge) == gitea ]]; then
       ctx=$(printf '%s\n' $promo_checked | sed '/^$/d' | jq -R . | jq -sc .)
       protections+=("$(jq -n --arg b "$b" --argjson ctx "$ctx" --argjson n "$papprovals" '
         {branch_name: $b, rule_name: $b, enable_push: false,
+         enable_push_whitelist: false, push_whitelist_usernames: [],
+         enable_merge_whitelist: false, merge_whitelist_usernames: [],
          enable_force_push: false, enable_bypass_allowlist: false,
          required_approvals: $n, enable_approvals_whitelist: false,
          dismiss_stale_approvals: true,

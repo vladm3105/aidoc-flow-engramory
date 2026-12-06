@@ -48,6 +48,10 @@ changed_files() {
   { git diff --name-only "$base" -- .; git ls-files --others --exclude-standard; } | sort -u
 }
 
+non_deleted_changed_files() {
+  { git diff --diff-filter=d --name-only "$base" -- .; git ls-files --others --exclude-standard; } | sort -u
+}
+
 fail=0
 added=$(added_lines)
 
@@ -88,7 +92,7 @@ if [[ -n $todo ]]; then
   sed 's/^/  /' <<<"$todo"
   if [[ -d $root/.ci-out ]]; then sed 's/^/TODO without ref: /' <<<"$todo" >>"$root/.ci-out/policy-warnings.txt"; fi
 fi
-mocks=$(changed_files | grep -iE '(^|/)[^/]*(mock|fake|stub)[^/]*\.[a-z]+$' | grep -vE '(^|/)(tests?|__tests__|spec|testdata|mocks?|fixtures?)/|_test\.|\.test\.|\.spec\.|(^|/)test_' || true)
+mocks=$(non_deleted_changed_files | grep -iE '(^|/)[^/]*(mock|fake|stub)[^/]*\.[a-z]+$' | grep -vE '(^|/)(tests?|__tests__|spec|testdata|mocks?|fixtures?)/|_test\.|\.test\.|\.spec\.|(^|/)test_' || true)
 if [[ -n $mocks ]]; then
   echo "POLICY WARNING: mock/fake/stub files outside test directories — confirm they are not temporary:"
   sed 's/^/  /' <<<"$mocks"
@@ -109,15 +113,68 @@ if [[ -n $deleted ]]; then
 fi
 
 # --- 4. Protected configuration (warn) -------------------------------------------------
-protected='^(\.ci/|\.ci-local/|\.ci-config$|lefthook\.ya?ml|\.pre-commit-config\.yaml|mise\.toml|\.mise\.toml|\.tool-versions$|rust-toolchain(\.toml)?|\.github/|\.claude/|AGENTS\.md|\.semgrep/|\.semgrepignore|\.ci-review/|\.gitleaks\.toml|\.gitleaksignore|sonar-project\.properties|\.markdownlint[^/]*|\.markdownlint-cli2[^/]*|\.yamllint[^/]*|\.lychee\.toml|\.lycheeignore|osv-scanner\.toml|\.trivyignore[^/]*|trivy\.yaml)|(^|/)(Taskfile|Taskfile[^/]*\.ya?ml|pyproject\.toml|setup\.cfg|\.coveragerc|pytest\.ini|mypy\.ini|ruff\.toml|\.ruff\.toml|Cargo\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|\.rustfmt\.toml|go\.mod|\.golangci\.ya?ml|biome\.jsonc?|tsconfig[^/]*\.json|package\.json|vitest\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|eslint\.config\.[cm]?[jt]s|\.eslintrc[^/]*|\.prettierrc[^/]*)$'
+# Critical CI/security/governance controls always warn even on deletion (anti-gaming).
+protected_critical='^(\.ci/|\.ci-local/|\.ci-config$|lefthook\.ya?ml|\.pre-commit-config\.yaml|\.github/|\.gitea/|\.claude/|AGENTS\.md|\.semgrep/|\.semgrepignore|\.ci-review/|\.gitleaks\.toml|\.gitleaksignore|osv-scanner\.toml|\.trivyignore[^/]*|trivy\.yaml)'
 extra=$(ci_config POLICY_PROTECTED_EXTRA "")
-[[ -n $extra ]] && protected="$protected|$extra"
-changed=$(changed_files | grep -E "$protected" || true)
+[[ -n $extra ]] && protected_critical="$protected_critical|$extra"
+# Build/package/linter/toolchain configs warn on add/modify/rename, skipping pure deletions (git diff D).
+protected_tooling='^(mise\.toml|\.mise\.toml|\.tool-versions$|rust-toolchain(\.toml)?|sonar-project\.properties|\.markdownlint[^/]*|\.markdownlint-cli2[^/]*|\.yamllint[^/]*|\.lychee\.toml|\.lycheeignore)|(^|/)(Taskfile|Taskfile[^/]*\.ya?ml|pyproject\.toml|setup\.cfg|\.coveragerc|pytest\.ini|mypy\.ini|ruff\.toml|\.ruff\.toml|Cargo\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|\.rustfmt\.toml|go\.mod|\.golangci\.ya?ml|biome\.jsonc?|tsconfig[^/]*\.json|package\.json|vitest\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|eslint\.config\.[cm]?[jt]s|\.eslintrc[^/]*|\.prettierrc[^/]*)$'
+changed=$({
+  changed_files | grep -E "$protected_critical" || true
+  non_deleted_changed_files | grep -E "$protected_tooling" || true
+} | sort -u)
 if [[ -n $changed ]]; then
   echo "POLICY WARNING: CI / tooling / quality configuration changed — requires human review:"
   sed 's/^/  /' <<<"$changed"
   if [[ -d $root/.ci-out ]]; then
     sed 's/^/config changed: /' <<<"$changed" >>"$root/.ci-out/policy-warnings.txt"
+  fi
+fi
+
+# --- 5. Canon-only CI/CD workflows & anti-direct-Stage-deploy guard (PLAN-062) --------
+# Scans .github/workflows/ and .gitea/workflows/ directly (never bypassed by POLICY_EXCLUDE).
+is_stage_ops=0
+if git remote -v 2>/dev/null | grep -Eq '([/:])platform-stage-ops(\.git)?([[:space:]]|$)'; then
+  is_stage_ops=1
+fi
+canon_wf_re='^(\.(github|gitea)/workflows/(verify|auto-merge|bot-signoff|branch-promotion|nightly-audit)\.yml|\.github/workflows/(audit-trail|quick-gates)\.yml)$'
+if [[ $is_stage_ops -eq 1 ]]; then
+  canon_wf_re='^(\.(github|gitea)/workflows/(verify|auto-merge|bot-signoff|branch-promotion|nightly-audit|deploy-stage)\.yml|\.github/workflows/(audit-trail|quick-gates)\.yml)$'
+fi
+added_wfs=$({
+  git diff --diff-filter=AMR --name-only "$base" -- .github/workflows .gitea/workflows 2>/dev/null || true
+  git ls-files --others --exclude-standard -- .github/workflows .gitea/workflows 2>/dev/null || true
+} | sort -u)
+if [[ -n $added_wfs ]]; then
+  bad_wfs=""
+  while IFS= read -r wf; do
+    [[ -n $wf ]] || continue
+    if ! grep -Eq "$canon_wf_re" <<<"$wf"; then
+      bad_wfs="${bad_wfs}${wf}"$'\n'
+    fi
+  done <<<"$added_wfs"
+  if [[ -n $bad_wfs ]]; then
+    echo "POLICY FAIL (PLAN-062): bespoke CI/CD workflow outside aiops-harness canon set (all pipelines belong in aiops-harness; deploy-stage.yml only in platform-stage-ops):"
+    sed 's/^/  /' <<<"${bad_wfs%$'\n'}"
+    fail=1
+  fi
+fi
+if [[ $is_stage_ops -eq 0 ]]; then
+  wf_added_lines=$({
+    git diff "$base" -U0 --no-color --no-ext-diff -- .github/workflows .gitea/workflows 2>/dev/null | awk '
+      /^\+\+\+ b\// { file = substr($0, 7); next }
+      /^\+\+\+ /    { file = ""; next }
+      /^\+/ && file != "" { print file ": " substr($0, 2) }'
+    git ls-files --others --exclude-standard -z -- .github/workflows .gitea/workflows 2>/dev/null | while IFS= read -r -d '' f; do
+      [[ -f $f ]] && grep -I -n -H '' "$f" 2>/dev/null | sed -E 's/^([^:]+):[0-9]+:/\1: /'
+    done
+  } || true)
+  stage_deploy_re='runs-on:.*\b(stage-deploy|staging)\b|100\.88\.0\.2|stage\.int\.aiops-flow\.io|tofu[[:space:]]+apply|docker[[:space:]]+compose[[:space:]]+up'
+  bad_stage=$(grep -E "$stage_deploy_re" <<<"$wf_added_lines" || true)
+  if [[ -n $bad_stage ]]; then
+    echo "POLICY FAIL (PLAN-062): direct Stage deployment workflow outside platform-stage-ops (all Stage deployments must flow through aiops-harness -> platform-stage-ops/deploy-stage.yml):"
+    sed 's/^/  /' <<<"$bad_stage"
+    fail=1
   fi
 fi
 
