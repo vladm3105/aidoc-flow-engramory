@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from engramory.adapters.dev.llm_litellm import LiteLLMAdapter
@@ -19,7 +19,7 @@ async def test_embed_empty_texts() -> None:
 
 @pytest.mark.asyncio
 async def test_embed_success() -> None:
-    adapter = LiteLLMAdapter(base_url="http://mock-proxy:4000/v1")
+    captured_bodies: list[dict[str, object]] = []
     mock_response = {
         "data": [
             {"index": 0, "embedding": [0.1, 0.2, 0.3]},
@@ -27,39 +27,39 @@ async def test_embed_success() -> None:
         ]
     }
 
-    mock_resp_obj = MagicMock()
-    mock_resp_obj.read.return_value = json.dumps(mock_response).encode("utf-8")
-    mock_resp_obj.__enter__.return_value = mock_resp_obj
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=mock_response)
 
-    with patch("urllib.request.urlopen", return_value=mock_resp_obj) as mock_urlopen:
-        vectors = await adapter.embed(texts=["hello", "world"])
-        assert len(vectors) == 2
-        assert vectors[0] == [0.1, 0.2, 0.3]
-        assert vectors[1] == [0.4, 0.5, 0.6]
-        assert mock_urlopen.call_count == 1
-        req = mock_urlopen.call_args[0][0]
-        sent_body = json.loads(req.data.decode("utf-8"))
-        assert sent_body["model"] == "embed"
-        assert sent_body["dimensions"] == 1536
+    adapter = LiteLLMAdapter(
+        base_url="http://mock-proxy:4000/v1",
+        transport=httpx.MockTransport(handler),
+    )
+    vectors = await adapter.embed(texts=["hello", "world"])
+    assert len(vectors) == 2
+    assert vectors[0] == [0.1, 0.2, 0.3]
+    assert vectors[1] == [0.4, 0.5, 0.6]
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["model"] == "embed"
+    assert captured_bodies[0]["dimensions"] == 1536
+    await adapter.aclose()
 
 
 @pytest.mark.asyncio
 async def test_chat_success() -> None:
-    adapter = LiteLLMAdapter(base_url="http://mock-proxy:4000/v1")
     mock_response = {
         "choices": [{"message": {"role": "assistant", "content": "Hello! I am Engramory."}}]
     }
-
-    mock_resp_obj = MagicMock()
-    mock_resp_obj.read.return_value = json.dumps(mock_response).encode("utf-8")
-    mock_resp_obj.__enter__.return_value = mock_resp_obj
-
-    with patch("urllib.request.urlopen", return_value=mock_resp_obj):
-        reply = await adapter.chat(
-            messages=[{"role": "user", "content": "Hi"}],
-            model="chat",
-        )
-        assert reply == "Hello! I am Engramory."
+    adapter = LiteLLMAdapter(
+        base_url="http://mock-proxy:4000/v1",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=mock_response)),
+    )
+    reply = await adapter.chat(
+        messages=[{"role": "user", "content": "Hi"}],
+        model="chat",
+    )
+    assert reply == "Hello! I am Engramory."
+    await adapter.aclose()
 
 
 def test_api_key_resolution(monkeypatch: pytest.MonkeyPatch) -> None:

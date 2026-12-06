@@ -1,7 +1,8 @@
-"""LiteLLMAdapter — LLMPort dev adapter via the LiteLLM proxy (ADR-04).
+"""LiteLLMAdapter — LLMPort dev/stage adapter via the LiteLLM proxy (ADR-04).
 
-Satisfies the LLMPort protocol using non-blocking calls (asyncio.to_thread over urllib.request)
-to LiteLLM's OpenAI-compatible endpoints (/v1/embeddings, /v1/chat/completions, and
+Satisfies the LLMPort protocol using lazy per-event-loop ``httpx.AsyncClient``
+connection pooling (keep-alive connections + bounded pool limits) against
+LiteLLM's OpenAI-compatible endpoints (/v1/embeddings, /v1/chat/completions, and
 /v1/audio/transcriptions).
 """
 
@@ -10,11 +11,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
-import urllib.request
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "http://localhost:4000/v1"
 DEFAULT_EMBED_MODEL = "embed"
@@ -32,7 +38,7 @@ def _strip_crlf(value: str) -> str:
 
 
 class LiteLLMAdapter:
-    """Dev-tier LLMPort implementation talking to the local/staging LiteLLM proxy."""
+    """Pooled async LLMPort implementation talking to the local/staging LiteLLM proxy."""
 
     def __init__(
         self,
@@ -44,6 +50,8 @@ class LiteLLMAdapter:
         default_vision_model: str | None = None,
         default_audio_model: str | None = None,
         timeout_sec: float | None = None,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         raw_url = base_url or os.getenv("LITELLM_BASE_URL") or DEFAULT_BASE_URL
         clean_url = raw_url.rstrip("/")
@@ -76,33 +84,64 @@ class LiteLLMAdapter:
             if timeout_sec is not None
             else (float(env_timeout) if env_timeout else 30.0)
         )
+        self._transport = transport
+        self._clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+            weakref.WeakKeyDictionary()
+        )
 
     @property
     def embed_model(self) -> str:
         """Configured default embedding model name."""
         return str(self._default_embed_model)
 
-    def _sync_request(self, endpoint: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _validated_url(self, endpoint: str) -> str:
         url = f"{self._base_url}/{endpoint.lstrip('/')}"
         if not url.startswith(("http://", "https://")):
             raise ValueError(f"LiteLLM base_url must use http:// or https://: {url!r}")
+        return url
+
+    def _client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        client = self._clients.get(loop)
+        if client is None or client.is_closed or loop.is_closed():
+            limits = httpx.Limits(
+                max_connections=64,
+                max_keepalive_connections=32,
+                keepalive_expiry=30.0,
+            )
+            timeout = httpx.Timeout(self._timeout_sec, connect=min(10.0, self._timeout_sec))
+            kwargs: dict[str, Any] = {"limits": limits, "timeout": timeout}
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            client = httpx.AsyncClient(**kwargs)
+            self._clients[loop] = client
+        return client
+
+    async def _stream_post(
+        self, url: str, *, content: bytes, headers: Mapping[str, str]
+    ) -> dict[str, Any]:
+        client = self._client()
+        async with client.stream("POST", url, content=content, headers=headers) as resp:
+            resp.raise_for_status()
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > MAX_RESPONSE_BYTES:
+                    raise RuntimeError(
+                        f"LiteLLM response exceeds MAX_RESPONSE_BYTES ({MAX_RESPONSE_BYTES})"
+                    )
+            return json.loads(buf.decode("utf-8"))  # type: ignore[no-any-return]  # reason: json.loads returns Any and caller validates keys
+
+    async def _post_json(self, endpoint: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        url = self._validated_url(endpoint)
         data = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        # nosemgrep  # reason: url scheme validated to http/https
-        with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:  # nosec B310  # reason: url scheme validated to http/https
-            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                raise RuntimeError(
-                    f"LiteLLM response exceeds MAX_RESPONSE_BYTES ({MAX_RESPONSE_BYTES})"
-                )
-            raw = raw_bytes.decode("utf-8")
-            return json.loads(raw)  # type: ignore[no-any-return]  # reason: json.loads returns Any and caller parses structure
+        return await self._stream_post(url, content=data, headers=headers)
 
-    def _sync_multipart_request(
+    async def _post_multipart(
         self,
         endpoint: str,
         *,
@@ -112,9 +151,7 @@ class LiteLLMAdapter:
         mime_type: str,
         file_bytes: bytes,
     ) -> dict[str, Any]:
-        url = f"{self._base_url}/{endpoint.lstrip('/')}"
-        if not url.startswith(("http://", "https://")):
-            raise ValueError(f"LiteLLM base_url must use http:// or https://: {url!r}")
+        url = self._validated_url(endpoint)
         boundary = f"----EngramoryBoundary{uuid.uuid4().hex}"
         body = bytearray()
         for k, v in fields.items():
@@ -141,16 +178,21 @@ class LiteLLMAdapter:
             "Content-Type": f"multipart/form-data; boundary={boundary}",
             "Authorization": f"Bearer {self._api_key}",
         }
-        req = urllib.request.Request(url, data=bytes(body), headers=headers, method="POST")
-        # nosemgrep  # reason: url scheme validated to http/https
-        with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:  # nosec B310  # reason: url scheme validated to http/https
-            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                raise RuntimeError(
-                    f"LiteLLM response exceeds MAX_RESPONSE_BYTES ({MAX_RESPONSE_BYTES})"
-                )
-            raw = raw_bytes.decode("utf-8")
-            return json.loads(raw)  # type: ignore[no-any-return]  # reason: json.loads returns Any and caller parses structure
+        return await self._stream_post(url, content=bytes(body), headers=headers)
+
+    async def aclose(self) -> None:
+        """Close loop-local pooled httpx.AsyncClient instances bound to active loops."""
+        items = list(self._clients.items())
+        self._clients.clear()
+        for owner_loop, client in items:
+            try:
+                if not owner_loop.is_closed() and not client.is_closed:
+                    await client.aclose()
+            except Exception as exc:  # noqa: BLE001  # reason: close() must not raise during adapter teardown
+                logger.debug("LiteLLMAdapter client close ignored: %s", exc)
+
+    async def close(self) -> None:
+        await self.aclose()
 
     async def chat(
         self,
@@ -169,7 +211,7 @@ class LiteLLMAdapter:
             "messages": list(messages),
             "temperature": temperature,
         }
-        res = await asyncio.to_thread(self._sync_request, "chat/completions", payload)
+        res = await self._post_json("chat/completions", payload)
         choices = res.get("choices", [])
         if not choices:
             raise RuntimeError(f"LiteLLM chat response contained no choices: {res}")
@@ -194,7 +236,7 @@ class LiteLLMAdapter:
         }
         if self._default_embed_dims:
             payload["dimensions"] = self._default_embed_dims
-        res = await asyncio.to_thread(self._sync_request, "embeddings", payload)
+        res = await self._post_json("embeddings", payload)
         data = res.get("data", [])
         if len(data) != len(texts):
             raise RuntimeError(
@@ -258,8 +300,7 @@ class LiteLLMAdapter:
             if model == "audio-transcribe"
             else model
         )
-        res = await asyncio.to_thread(
-            self._sync_multipart_request,
+        res = await self._post_multipart(
             "audio/transcriptions",
             fields={"model": chosen_model, "response_format": "verbose_json"},
             file_field="file",

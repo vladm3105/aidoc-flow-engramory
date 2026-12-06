@@ -15,9 +15,9 @@ title: "Ports & Portability"
 
 document_control:
   status: Approved
-  version: "1.4"
+  version: "1.5"
   date_created: "2026-06-22T00:00:00"
-  last_updated: "2026-11-22T00:00:00"
+  last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
   component: "PortsAndAdapters"
   tdd_ready_score: "95/100"
@@ -26,10 +26,10 @@ component_overview:
   description: |
     The vendor-neutral stdlib-only port interfaces the core depends on, their per-environment adapters
     (`ACTIVE_PROFILES`: `dev`, `stage` | `PLANNED_PROFILES`: `gcp`, `azure`) selected by `ENGRAMORY_PROFILE`
-    (where `"stage"` binds self-hosted Postgres/Neo4j/NATS/LiteLLM adapters while ADR-10 `require_dev_profile`
+    (where `"stage"` binds self-hosted Postgres/Neo4j/NATS/LiteLLM/Valkey adapters while ADR-10 `require_dev_profile`
     still refuses non-`"dev"` CLI execution, and `gcp`/`azure` raise `NotImplementedError` until `BRD-02`),
-    alongside explicit status distinguishing the 5 active ports (`StoragePort`, `VectorPort`, `GraphPort`,
-    `LLMPort`, `EventsPort`) from 3 planned/deferred ports (`CachePort`, `SecretsPort`, `MemoryPort`).
+    alongside explicit status distinguishing the 6 active ports (`StoragePort`, `VectorPort`, `GraphPort`,
+    `CachePort`, `LLMPort`, `EventsPort`) from 2 planned/deferred ports (`SecretsPort`, `MemoryPort`).
   architecture_decision: "@adr: ADR-02"
   diagram:
     tags: ["@diagram: c4-l3", "@diagram: dfd-l3"]
@@ -61,12 +61,12 @@ interfaces:
     - name: "CachePort"
       type: "class"
       signature: "class CachePort(Protocol): ..."
-      description: "[PLANNED/DEFERRED -> BRD-02] Optional session/L1 cache protocol (Valkey | Memorystore | Azure Cache); zero runtime consumers in v0.3.0."
+      description: "[ACTIVE] Fail-open key/value, atomic counter/nonce, capped-list, and set-index cache protocol implemented by `ValkeyCacheAdapter` (`ENGRAMORY_CACHE_URL`, `redis.asyncio`, <=150ms socket timeout) for L1 working memory, float32 embedding cache, nonce-epoch L2/L0 read cache, and L3 profile cache."
       errors: []
     - name: "LLMPort"
       type: "class"
       signature: "class LLMPort(Protocol): ..."
-      description: "[ACTIVE] Embeddings (including explicit 1536 dimensions), text generation, vision captioning (describe_image), and audio ASR transcription (transcribe_audio) via LiteLLMAdapter gateway."
+      description: "[ACTIVE] Embeddings (including explicit 1536 dimensions), text generation, vision captioning (describe_image), and audio ASR transcription (transcribe_audio) via pooled httpx.AsyncClient LiteLLMAdapter gateway."
       errors: []
     - name: "SecretsPort"
       type: "class"
