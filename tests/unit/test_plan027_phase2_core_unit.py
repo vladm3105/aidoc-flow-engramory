@@ -17,11 +17,13 @@ from engramory.core.memory_cache import (
     emb_key,
     filter_l1_records,
     get_or_init_epoch,
+    l0_kb_key,
     l1_key,
     l1_sess_key,
     l1_sessidx_key,
     l2_search_key,
     pack_embedding_f32,
+    profile_key,
     publish_reflect_wake,
     purge_agent_l1,
     push_l1_episode,
@@ -94,6 +96,7 @@ class _FakeCache:
 
     async def expire(self, *, key: str, ttl_seconds: int) -> None:
         del key, ttl_seconds
+        self.expired_calls = getattr(self, "expired_calls", 0) + 1
 
     async def sadd(
         self, *, key: str, members: list[str] | tuple[str, ...], ttl_seconds: int | None = None
@@ -151,16 +154,31 @@ async def test_nonce_epoch_never_zero_and_resets_after_eviction() -> None:
     ep3 = await get_or_init_epoch(cache, "t-epoch")
     assert ep3 is not None and ep3 != "0" and int(ep3) != int(ep1)
 
+    # Non-numeric corrupted epoch is rejected and re-seeded; incr() == 0 skips expire()
+    cache.kv[key_a_raw := list(cache.kv.keys())[0]] = b"not-an-int"
+    ep4 = await get_or_init_epoch(cache, "t-epoch")
+    assert ep4 is not None and ep4.isdigit() and ep4 != "0"
+
+    class _ZeroIncrCache(_FakeCache):
+        async def incr(self, *, key: str) -> int:
+            del key
+            return 0
+
+    zc = _ZeroIncrCache()
+    await bump_epoch(zc, "t-epoch")
+    await bump_epoch(zc, "t-epoch")
+    assert getattr(zc, "expired_calls", 0) == 0
+
     key_a = l2_search_key(
         tenant_id="t-epoch",
         epoch=ep2,
         agent_id="a1",
         project_id="p1",
         domain_id=None,
-        scopes=("agent",),
+        scopes=("agent", "project"),
         brain_variant=None,
         specialization=None,
-        memory_types=None,
+        memory_types=("semantic", "episodic"),
         k=8,
         token_budget=2000,
         expand_graph=False,
@@ -181,7 +199,38 @@ async def test_nonce_epoch_never_zero_and_resets_after_eviction() -> None:
         expand_graph=False,
         query="postgres deadlock",
     )
-    assert key_a != key_b
+    key_a_reordered = l2_search_key(
+        tenant_id="t-epoch",
+        epoch=ep2,
+        agent_id="a1",
+        project_id="p1",
+        domain_id=None,
+        scopes=("project", "agent"),
+        brain_variant=None,
+        specialization=None,
+        memory_types=("episodic", "semantic"),
+        k=8,
+        token_budget=2000,
+        expand_graph=False,
+        query="postgres deadlock",
+    )
+    assert key_a != key_b and key_a == key_a_reordered
+    assert l0_kb_key(
+        tenant_id="t-epoch",
+        epoch=ep2,
+        agent_id="a1",
+        project_id="p1",
+        domain_id=None,
+        scope="project",
+        allowed_scopes=("project", "agent"),
+        modality=None,
+        expand_graph=False,
+        graph_depth=1,
+        limit=5,
+        query="postgres deadlock",
+    ).startswith("eng:l0k:")
+    assert profile_key("t-epoch", "a1") != profile_key("t-epoch", "a2")
+    del key_a_raw
 
     down_cache = _FakeCache(fail=True)
     assert await get_or_init_epoch(down_cache, "t-epoch") is None
@@ -205,6 +254,12 @@ async def test_l1_push_filter_purge_and_wake_publish() -> None:
         },
     )
     await push_l1_episode(cache, episode_id="ep-101", episode=ep, session_id="sess-42")
+    assert (
+        await read_l1_episodes(
+            cache, tenant_id="t1", agent_id="agent-1", project_id="proj-1", limit=0
+        )
+        == []
+    )
     main_items = await read_l1_episodes(
         cache, tenant_id="t1", agent_id="agent-1", project_id="proj-1"
     )
@@ -250,6 +305,34 @@ async def test_l1_push_filter_purge_and_wake_publish() -> None:
         )
         == []
     )
+
+    assert (
+        filter_l1_records(
+            [
+                {
+                    **main_items[0],
+                    "specializations": "valkey",
+                    "ts": "invalid-ts",
+                }
+            ],
+            tenant_id="t1",
+            agent_id="agent-1",
+            project_id="proj-1",
+            domain_id="core",
+            allowed_scopes=("agent", "project"),
+            specialization="valkey",
+        )
+        == []
+    )
+    malformed_ts_match = filter_l1_records(
+        [{**main_items[0], "ts": "invalid-ts"}],
+        tenant_id="t1",
+        agent_id="agent-1",
+        project_id="proj-1",
+        domain_id="core",
+        allowed_scopes=("agent", "project"),
+    )
+    assert len(malformed_ts_match) == 1
 
     removed = await purge_agent_l1(cache, tenant_id="t1", agent_id="agent-1", project_id="proj-1")
     assert removed >= 2
@@ -343,3 +426,21 @@ async def test_litellm_pooled_client_reuse_aclose_and_errors() -> None:
     with pytest.raises(RuntimeError, match="MAX_RESPONSE_BYTES"):
         await big_adapter._post_json("chat/completions", {"model": "chat", "messages": []})
     await big_adapter.close()
+
+
+def test_litellm_sequential_event_loops_do_not_alias() -> None:
+    import asyncio
+
+    adapter = LiteLLMAdapter(
+        base_url="http://mock-proxy:4000/v1",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        ),
+    )
+
+    async def _one_call() -> str:
+        return await adapter.chat(messages=[{"role": "user", "content": "hi"}])
+
+    assert asyncio.run(_one_call()) == "ok"
+    assert asyncio.run(_one_call()) == "ok"
+    asyncio.run(adapter.aclose())
