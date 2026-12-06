@@ -21,7 +21,7 @@ Both run on the **same PostgreSQL spine** and are reached through **one unified 
 | Lifecycle | Distilled (multi-model `brain_variant`) → promoted → exported/offboarded or forgotten | Versioned, permanent (append-only) |
 | Schema | `episodes`, `memories`, `agent_profiles`, `consolidation_runs`, `memory_retrievals`, `memory_usage_stats`, `distillation_leases` | `kb_sections`, `kb_blobs`, `kb_blob_chunks`, `kb_blob_chunks_large` (migrations `0003`–`0014`) |
 | Scale profile | High-frequency append + per-variant reflection/compaction + specialist isolation | Massive document & multimodal corpora (`PDF`, `DOCX`, images, audio, `20 GB+` video) |
-| MCP / CLI tools | `memory add/search/feedback/forget/supersede/promote/distill`, `profile get/set/list/export-brain/import-brain/compare-brains/offboard` | `knowledge ingest/ingest-media/search/sync-git`, `sdd *`, `docs *` |
+| MCP / CLI tools | `memory add/recent/search/feedback/forget/supersede/promote/distill`, `profile get/set/list/export-brain/import-brain/compare-brains/offboard` | `knowledge ingest/ingest-media/search/sync-git`, `sdd *`, `docs *` |
 | Code | `src/engramory/core/memory.py`, `src/engramory/workers/distillation.py` | `src/engramory/core/knowledge.py`, `src/engramory/core/extraction/` |
 
 Memory is **per-agent and cross-project** (L2 recalls lessons distilled in *other* projects) — not per-project only. Knowledge is **multi-tenant and scoped**, not a single global pool.

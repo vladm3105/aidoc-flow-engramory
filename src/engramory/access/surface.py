@@ -1229,9 +1229,7 @@ class AccessSurface:
         )
         pk = profile_key(ctx.tenant_id, ctx.agent_id)
         profile = (
-            deserialize_profile(await self._cache.get(key=pk))
-            if self._cache is not None
-            else None
+            deserialize_profile(await self._cache.get(key=pk)) if self._cache is not None else None
         )
         if profile is None:
             profile = await self._repo.get_agent_profile(ctx.agent_id, tenant_id=ctx.tenant_id)
@@ -2659,9 +2657,7 @@ class AccessSurface:
         ep_id = await self._repo.add_episode(ep)
         raw_session = ev.payload.get("session_id") if isinstance(ev.payload, Mapping) else None
         ev_session = str(raw_session).strip() if raw_session else None
-        await push_l1_episode(
-            self._cache, episode_id=ep_id, episode=ep, session_id=ev_session
-        )
+        await push_l1_episode(self._cache, episode_id=ep_id, episode=ep, session_id=ev_session)
         await publish_reflect_wake(
             self._events,
             tenant_id=ctx.tenant_id,

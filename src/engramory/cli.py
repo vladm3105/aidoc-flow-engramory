@@ -771,16 +771,17 @@ def _cmd_worker_start(args: argparse.Namespace) -> int:
     if not tenant_id and config.path != Path(".env"):
         tenant_id = config.ctx.tenant_id
     interval = args.interval or int(os.getenv("ENGRAMORY_REFLECT_INTERVAL_SEC", "300"))
-    return start_daemon(
-        repo,
-        llm=adapters.llm,
-        vector=adapters.vector,
-        events=adapters.events,
-        storage=getattr(adapters, "storage", None),
-        cache=getattr(adapters, "cache", None),
-        interval_sec=interval,
-        tenant_id=tenant_id,
-    )
+    worker_kwargs: dict[str, Any] = {
+        "llm": adapters.llm,
+        "vector": adapters.vector,
+        "events": adapters.events,
+        "storage": getattr(adapters, "storage", None),
+        "interval_sec": interval,
+        "tenant_id": tenant_id,
+    }
+    if getattr(adapters, "cache", None) is not None:
+        worker_kwargs["cache"] = adapters.cache
+    return start_daemon(repo, **worker_kwargs)
 
 
 def _cmd_profile_get(args: argparse.Namespace) -> int:

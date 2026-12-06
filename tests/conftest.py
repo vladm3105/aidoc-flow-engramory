@@ -29,6 +29,7 @@ import pytest_asyncio
 
 PG_IMAGE = "pgvector/pgvector:pg18"
 NEO4J_IMAGE = "neo4j:5.26-community"
+VALKEY_IMAGE = "valkey/valkey:8-alpine"
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "db" / "migrations"
 
@@ -290,6 +291,64 @@ async def neo4j_adapter(_neo4j_endpoint: tuple[str, tuple[str, str]]) -> AsyncIt
         await adapter.close()
 
 
+def _wait_tcp(host: str, port: int, timeout_sec: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout_sec):
+            return True
+    except OSError:
+        return False
+
+
+@pytest.fixture(scope="session")
+def valkey_url() -> Iterator[str]:
+    env_url = os.environ.get("ENGRAMORY_TEST_CACHE_URL")
+    if env_url:
+        yield env_url
+        return
+
+    if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
+        pytest.skip("valkey/docker unavailable — reason: requires docker daemon")
+
+    port = _free_port()
+    name = f"engramory-valkey-it-{uuid.uuid4().hex[:8]}"
+    try:
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                name,
+                "-p",
+                f"127.0.0.1:{port}:6379",
+                VALKEY_IMAGE,
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"valkey docker run failed (rc={exc.returncode}): {exc.stderr.decode(errors='replace')}"
+        ) from exc
+
+    try:
+        deadline = time.monotonic() + 30
+        while not _wait_tcp("127.0.0.1", port):
+            if not _container_running(name) or time.monotonic() > deadline:
+                raise RuntimeError(f"valkey container not ready; logs:\n{_container_logs(name)}")
+            time.sleep(0.2)
+        yield f"redis://127.0.0.1:{port}/0"
+    finally:
+        rm = subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        if rm.returncode != 0:
+            import warnings
+
+            warnings.warn(
+                f"leaked container {name}: {rm.stderr.decode(errors='replace')}",
+                stacklevel=1,
+            )
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Automatically tag integration/e2e/conformance tests with `@pytest.mark.integration`."""
     integration_dirs = ("integration", "e2e", "conformance")
@@ -301,5 +360,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             any(d in parts for d in integration_dirs)
             or "pg_dsn" in fixturenames
             or "neo4j_adapter" in fixturenames
+            or "valkey_url" in fixturenames
         ):
             item.add_marker(pytest.mark.integration)

@@ -120,8 +120,8 @@ Each capability is accessed through a port; here are the adapters per environmen
 | **Relational + Vector** (`VectorPort`) | **PostgreSQL 18** + **pgvector** (Docker) | Cloud SQL / **AlloyDB** for PostgreSQL (pgvector) | Azure Database for PostgreSQL Flexible Server (pgvector) |
 | **Graph** (`GraphPort`, `Decision D17`) | **PostgreSQL 18** (canonical entities/edges + `1–2` hop CTEs) + **Neo4j 5.26 Community** (`Adopt`, `stage-neo4j` / Docker) as needed for multi-hop Cypher, lineage & GraphRAG | **Neo4j Aura** (managed, on GCP) or pure-Postgres | **Neo4j Aura** (managed, on Azure) or managed Apache AGE |
 | **Object & Multimodal Blob storage** (`StoragePort`, `Rule D14a`/`D14b`) | **PostgreSQL 18 Chunked Blob CAS (`PgBlobStorageAdapter` in `TABLESPACE ts_blob_cold` up to `20 GB+`)** or **OCI Object Storage** (`LocalFsBackend` for offline tests; see [MULTIMODAL_AND_POSTGRES_BLOB_STORAGE.md](MULTIMODAL_AND_POSTGRES_BLOB_STORAGE.md)) | Cloud Storage (GCS) or AlloyDB / Cloud SQL Chunked Blob CAS | Azure Blob Storage or Flexible Server Chunked Blob CAS |
-| **Cache / session L1** (`CachePort`) | Redis (Docker) | Memorystore for Redis | Azure Cache for Redis |
-| **LLM + embeddings** (`LLMPort`) | **LiteLLM → Ollama** (local models) | LiteLLM → **Vertex AI Model Garden** | LiteLLM → **Azure OpenAI / AI Foundry** |
+| **Cache / session L1** (`CachePort`) | **Valkey 8** (`ValkeyCacheAdapter` via `redis.asyncio`, fail-open <=150ms) | Memorystore for Redis/Valkey | Azure Cache for Redis |
+| **LLM + embeddings** (`LLMPort`) | **LiteLLM → Ollama / Infiro** (pooled `httpx.AsyncClient` keep-alive transport) | LiteLLM → **Vertex AI Model Garden** | LiteLLM → **Azure OpenAI / AI Foundry** |
 | **Secrets** (`SecretsPort`) | Docker env / SOPS / Infisical | Secret Manager | Azure Key Vault |
 | **Identity / auth** (gateway concern, not a core port) | **Keycloak / Authentik** (OIDC) | Identity Platform | Entra ID (Azure AD B2C) |
 | **Events** (`EventsPort`) | Redis Streams / NATS | Pub/Sub | Azure Service Bus / Event Grid |
@@ -168,7 +168,7 @@ This is the key upgrade: memory is no longer only per-tenant — **each agent ha
 | Layer | Lifespan | Backend (dev → cloud) | Notes |
 |---|---|---|---|
 | **L0 Knowledge base** | permanent | Postgres + object storage | Documents/sections (RAC ingestion + Nexus spaces) |
-| **L1 Short-term** | session / project | Redis (session) + Postgres (project working set) | Distilled into L2 at project end |
+| **L1 Short-term** | session / project (TTL `7200s`) | **Valkey ring buffer (`eng:l1:*`)** + **Postgres cold fallback** | Sub-20ms unreflected working memory via `memory_search` & `memory_recent_episodes` until `reflect()` |
 | **L2 Long-term distilled** | permanent | **Postgres (canonical)** | Three types below |
 | **L3 Agent identity + distillation** | permanent, evolving | Postgres + worker | Per-agent profile + reflection/consolidation jobs |
 

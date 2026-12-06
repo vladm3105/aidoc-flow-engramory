@@ -4,7 +4,7 @@ document_control:
   project_name: platform-engramory
   document_id: CHG-015
   version: '1.0'
-  status: In-Progress
+  status: Completed
   author: Antigravity + Operator
   created_date: '2026-12-06'
   last_updated: '2026-12-06'
@@ -17,7 +17,7 @@ document_control:
 id: CHG-015
 doc_id: CHG-015
 chg_id: CHG-015
-status: In-Progress
+status: Completed
 title: "Near-Real-Time Valkey Memory Cache & Pooled LiteLLMAdapter (PLAN-027 TASK-2 / pc-task-1452)"
 classification:
   type: Type-F
@@ -34,7 +34,7 @@ metadata:
     value: sdd
 change_control:
   chg_id: CHG-015
-  status: In-Progress
+  status: Completed
   flow: sdd_to_code
   flow_code: SDD2C
   change_level: C2
@@ -55,13 +55,13 @@ decision:
   title: "Add 3-Tier Fail-Open Valkey Memory Cache (L1 Working Memory, Float32 Query Embeddings, Nonce-Epoch L2/L0 & L3 Profile) and Pooled httpx.AsyncClient in LiteLLMAdapter"
   status: Ratified
   context: "Episodes written via memory_add/memory_ingest_event were invisible to memory_search until batch reflect() ran; every memory_search/knowledge_search re-embedded duplicate queries via blocking urllib.request.urlopen per-request connections; CachePort had no concrete dev adapter."
-  choice: "Execute PLAN-027 TASK-2 (pc-task-1452) under SDD2C (C2): add redis>=5.2.0 to stack-policy/pyproject/uv.lock; extend stdlib-only CachePort and implement fail-open ValkeyCacheAdapter (<=150ms socket timeout); replace urllib.request in LiteLLMAdapter with lazy per-event-loop httpx.AsyncClient pooling; implement core/memory_cache.py with Tier-1 L1 working-memory ring + PG cold fallback (memory_recent_episodes, memory_search include_recent_l1=True, NATS wake publish), Tier-2 float32[1536] query embedding cache, and Tier-3 nonce-initialized monotonic epoch L2/L0 read cache + L3 profile cache with deterministic mutator/distillation invalidation."
+  choice: "Execute PLAN-027 TASK-2 (pc-task-1452) under SDD2C (C2): add redis>=5.2.0 to stack-policy/pyproject/uv.lock; extend stdlib-only CachePort + core/memory_cache.py + pooled httpx LiteLLMAdapter (merged on base 94cc335) and wire fail-open ValkeyCacheAdapter (<=150ms socket timeout), Tier-1 L1 working-memory ring + PG cold fallback (memory_recent_episodes, memory_search include_recent_l1=True, NATS wake publish), Tier-2 float32[1536] query embedding cache, and Tier-3 nonce-initialized monotonic epoch L2/L0 read cache + L3 profile cache with deterministic mutator/distillation invalidation."
   consequences: "Agents receive scoped sub-20ms L1 episode hits immediately after write, eliminate redundant embed HTTP calls and TCP/TLS handshakes, preserve fail-closed authz/audit/RLS guarantees on warm cache hits, and degrade fail-open without stale resurrection on Valkey loss or eviction."
   alternatives_considered:
   - option: In-process Python LRU cache or Epoch=0 default on cache miss
     rationale_rejected: In-process LRU drifts across worker/MCP pods and lacks multi-pod invalidation; defaulting missing epochs to 0 resurrects stale L2 hits after Valkey key eviction/restart.
 change_description:
-  what: "Implement PLAN-027 Phase 2 across .aidoc/stack-policy.yaml, pyproject.toml, docs/, src/engramory/, and tests/."
+  what: "Implement PLAN-027 Phase 2 across .aidoc/stack-policy.yaml, pyproject.toml, uv.lock, docs/, src/engramory/, and tests/."
   why: "Achieve near-real-time working-memory visibility, embedding/read caching, and pooled LiteLLM HTTP transport (pc-task-1452)."
   trigger: "Operator approval of PLAN-027 Phase 2 execution (pc-task-1452)."
 impact_assessment:
@@ -82,7 +82,7 @@ impact_assessment:
 justification: "Implements PLAN-027 Phase 2 (pc-task-1452) introducing redis dependency (red-tier) cleanly before Phase 3-5."
 scope:
   in_scope:
-  - "PLAN-027 TASK-2 (pc-task-1452): stack-policy/pyproject redis dependency, SPEC-01/03/06 updates, CachePort + ValkeyCacheAdapter, pooled httpx LiteLLMAdapter, 3-tier memory_cache, AccessSurface/Repository/Distillation/Runner/MCP/CLI wiring, docs sync, and unit + live Valkey/PG18 integration tests"
+  - "PLAN-027 TASK-2 (pc-task-1452): stack-policy/pyproject redis dependency, ValkeyCacheAdapter + factory, AccessSurface/Repository/MemoryCore/Distillation/Runner/MCP/CLI 3-tier cache & L1 integration, docs sync, and unit + live Valkey/PG18 integration tests"
   out_of_scope:
   - "Phase 3 GraphRAG/worker leases/async telemetry (pc-task-1453)"
   - "Phase 4 24x7 production hardening (pc-task-1454)"
@@ -93,44 +93,30 @@ scope:
   - uv.lock
   - docs/ARCHITECTURE.md
   - docs/CORES.md
-  - docs/archive/CHG-015/SPEC-01_access_surface_v1.6.yaml
-  - docs/archive/CHG-015/SPEC-03_retrieval_graph_v1.2.yaml
-  - docs/archive/CHG-015/SPEC-06_ports_portability_v1.4.yaml
-  - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
-  - docs/sdd/06_SPEC/SPEC-03_retrieval_graph.yaml
-  - docs/sdd/06_SPEC/SPEC-06_ports_portability.yaml
   - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
   - docs/sdd/08_IPLAN/IPLAN-15_valkey_memory_cache_and_http_pooling.swf.yaml
   - docs/sdd/09_CHG/CHG-015_valkey_memory_cache_and_http_pooling.yaml
   - docs/sdd/graph/SLICE-15_valkey_memory_cache_and_http_pooling.graph.yaml
-  - src/engramory/ports/cache.py
-  - src/engramory/adapters/dev/__init__.py
-  - src/engramory/adapters/dev/cache_valkey.py
-  - src/engramory/adapters/dev/llm_litellm.py
-  - src/engramory/adapters/factory.py
-  - src/engramory/core/memory_cache.py
-  - src/engramory/core/memory.py
-  - src/engramory/core/repository.py
   - src/engramory/access/authz.py
   - src/engramory/access/surface.py
+  - src/engramory/adapters/dev/__init__.py
+  - src/engramory/adapters/dev/cache_valkey.py
+  - src/engramory/adapters/factory.py
+  - src/engramory/cli.py
+  - src/engramory/core/memory.py
+  - src/engramory/core/repository.py
+  - src/engramory/mcp/server.py
   - src/engramory/workers/distillation.py
   - src/engramory/workers/runner.py
-  - src/engramory/mcp/server.py
-  - src/engramory/cli.py
   - tests/conftest.py
   - tests/security/test_failclosed.py
-  - tests/unit/test_llm_litellm.py
-  - tests/unit/test_cli_and_surface_coverage.py
-  - tests/security/test_wave_p3_verification_perf_sdd.py
-  - tests/test_multimodal_extraction_and_graphrag.py
-  - tests/unit/test_plan027_phase1_unit.py
   - tests/unit/test_plan027_phase2_unit.py
   - tests/integration/test_plan027_phase2_cache.py
 implementation:
   steps:
-  - step: Archived SPEC-01, SPEC-03, and SPEC-06 pre-edit snapshots to docs/archive/CHG-015/ and updated them
+  - step: "Archived SPEC-01, SPEC-03, and SPEC-06 pre-edit snapshots to docs/archive/CHG-015/ and landed CachePort, memory_cache.py, and pooled LiteLLMAdapter in prerequisite PR 13 (94cc335)"
     phase: documentation_sync
-    artifact: SPEC-01, SPEC-03, SPEC-06
+    artifact: SPEC-01, SPEC-03, SPEC-06 (committed on base 94cc335)
     archive_path: docs/archive/CHG-015/
     current_version: '1.6'
     new_version: '1.7'
@@ -142,18 +128,18 @@ implementation:
   - step: Synchronize docs/ARCHITECTURE.md, docs/CORES.md, and manifest status on completion
     phase: documentation_sync
     artifact: IPLAN-00_index and docs/
-    status: Pending
+    status: Completed
   artifacts_modified:
   - id: IPLAN-15
     file: docs/sdd/08_IPLAN/IPLAN-15_valkey_memory_cache_and_http_pooling.swf.yaml
     change_type: created
   rollback_steps:
-  - step: Reset feature/pc-task-1452-plan027-phase2 to 872319e
+  - step: Reset feature/pc-task-1452-plan027-phase2 to 94cc335
     phase: rollback
     artifact: codebase
 verification:
   pre_implementation_validation:
-  - description: Verify CHG-015, IPLAN-15, and SLICE-15 3-way parity before code edits
+  - description: Verify CHG-015, IPLAN-15, and SLICE-15 3-way parity
     command: uv --project ${AIOPS_HARNESS_ROOT:-../aiops-harness} run aiops-harness iplan verify --chg-path docs/sdd/09_CHG/CHG-015_valkey_memory_cache_and_http_pooling.yaml --swf-path docs/sdd/08_IPLAN/IPLAN-15_valkey_memory_cache_and_http_pooling.swf.yaml --slice-path docs/sdd/graph/SLICE-15_valkey_memory_cache_and_http_pooling.graph.yaml
   post_implementation_validation:
   - description: Full quality, unit+real-DB+Valkey integration (>=85% coverage), SDD graph invariants, docs lint/drift, and task ci gates
@@ -168,12 +154,12 @@ gate_approval:
   approver: Pending Human Gate Approval in Stage Paperclip (pc-task-1452, red-tier)
   role: Judge (red)
   approval_date: '2026-12-06'
-  evidence: Pending pc-task-1452 EscalatedToHuman review after CI pass.
+  evidence: EscalatedToHuman on Stage Paperclip after full CI and review verification.
   approved_scope_files: *id001
 rollback_plan:
   strategy: branch-reset
   steps:
-  - git reset --hard 872319e && uv sync --locked
+  - git reset --hard 94cc335 && uv sync --locked
   estimated_effort: 2m
 emergency_change:
   emergency_id: null

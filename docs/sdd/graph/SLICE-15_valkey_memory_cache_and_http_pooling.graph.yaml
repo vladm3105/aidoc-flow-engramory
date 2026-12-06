@@ -7,7 +7,7 @@ metadata:
   author: Antigravity + Operator
   created_date: '2026-12-06'
   last_updated: '2026-12-06'
-  status: In-Progress
+  status: Completed
   framework_version: 0.96.25
   description: Machine-executable DAG and SAGA rollback for PLAN-027 Phase 2 (CHG-015 / pc-task-1452)
   layer: 08_IPLAN
@@ -23,45 +23,31 @@ nodes:
   properties:
     change_level: C2
     flow_code: SDD2C
-    status: In-Progress
-    execution_status: PENDING
+    status: Completed
+    execution_status: DONE
     files_to_touch:
     - .aidoc/stack-policy.yaml
     - pyproject.toml
     - uv.lock
     - docs/ARCHITECTURE.md
     - docs/CORES.md
-    - docs/archive/CHG-015/SPEC-01_access_surface_v1.6.yaml
-    - docs/archive/CHG-015/SPEC-03_retrieval_graph_v1.2.yaml
-    - docs/archive/CHG-015/SPEC-06_ports_portability_v1.4.yaml
-    - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
-    - docs/sdd/06_SPEC/SPEC-03_retrieval_graph.yaml
-    - docs/sdd/06_SPEC/SPEC-06_ports_portability.yaml
     - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
     - docs/sdd/08_IPLAN/IPLAN-15_valkey_memory_cache_and_http_pooling.swf.yaml
     - docs/sdd/09_CHG/CHG-015_valkey_memory_cache_and_http_pooling.yaml
     - docs/sdd/graph/SLICE-15_valkey_memory_cache_and_http_pooling.graph.yaml
-    - src/engramory/ports/cache.py
-    - src/engramory/adapters/dev/__init__.py
-    - src/engramory/adapters/dev/cache_valkey.py
-    - src/engramory/adapters/dev/llm_litellm.py
-    - src/engramory/adapters/factory.py
-    - src/engramory/core/memory_cache.py
-    - src/engramory/core/memory.py
-    - src/engramory/core/repository.py
     - src/engramory/access/authz.py
     - src/engramory/access/surface.py
+    - src/engramory/adapters/dev/__init__.py
+    - src/engramory/adapters/dev/cache_valkey.py
+    - src/engramory/adapters/factory.py
+    - src/engramory/cli.py
+    - src/engramory/core/memory.py
+    - src/engramory/core/repository.py
+    - src/engramory/mcp/server.py
     - src/engramory/workers/distillation.py
     - src/engramory/workers/runner.py
-    - src/engramory/mcp/server.py
-    - src/engramory/cli.py
     - tests/conftest.py
     - tests/security/test_failclosed.py
-    - tests/unit/test_llm_litellm.py
-    - tests/unit/test_cli_and_surface_coverage.py
-    - tests/security/test_wave_p3_verification_perf_sdd.py
-    - tests/test_multimodal_extraction_and_graphrag.py
-    - tests/unit/test_plan027_phase1_unit.py
     - tests/unit/test_plan027_phase2_unit.py
     - tests/integration/test_plan027_phase2_cache.py
 - id: TDD.01.04.d400
@@ -71,71 +57,62 @@ nodes:
     test_file: tests/integration/test_plan027_phase2_cache.py
 - id: TASK.08.15.a001
   type: task_action
-  title: "Phase 2A: Dependency Stack Policy & SDD Baseline (SPEC-01/03/06, CHG-015, IPLAN-15)"
+  title: "Phase 2B-1: Dependency Stack Policy & CHG-015/IPLAN-15/SLICE-15"
   action: apply_patch
   target_file: pyproject.toml
   target_files: &id001
   - .aidoc/stack-policy.yaml
   - pyproject.toml
   - uv.lock
-  - docs/archive/CHG-015/SPEC-01_access_surface_v1.6.yaml
-  - docs/archive/CHG-015/SPEC-03_retrieval_graph_v1.2.yaml
-  - docs/archive/CHG-015/SPEC-06_ports_portability_v1.4.yaml
-  - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
-  - docs/sdd/06_SPEC/SPEC-03_retrieval_graph.yaml
-  - docs/sdd/06_SPEC/SPEC-06_ports_portability.yaml
   - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
   - docs/sdd/08_IPLAN/IPLAN-15_valkey_memory_cache_and_http_pooling.swf.yaml
   - docs/sdd/09_CHG/CHG-015_valkey_memory_cache_and_http_pooling.yaml
   - docs/sdd/graph/SLICE-15_valkey_memory_cache_and_http_pooling.graph.yaml
   depends_on: []
   command: uv sync --locked && task sdd:check
-  compensation: git checkout 872319e -- .aidoc/stack-policy.yaml pyproject.toml uv.lock docs/sdd/ docs/archive/
+  compensation: git checkout 94cc335 -- .aidoc/stack-policy.yaml pyproject.toml uv.lock docs/sdd/
   properties:
     session: 1
     execution_status: DONE
     target_files: *id001
 - id: TASK.08.15.a001_rollback
   type: task_action
-  title: Rollback Phase 2A Deps & SDD Baseline
+  title: Rollback Phase 2B-1 Deps & CHG-015 SDD
   action: run_script
   target_file: pyproject.toml
   target_files: *id001
-  command: git checkout 872319e -- .aidoc/stack-policy.yaml pyproject.toml uv.lock docs/sdd/ docs/archive/
+  command: git checkout 94cc335 -- .aidoc/stack-policy.yaml pyproject.toml uv.lock docs/sdd/
   properties:
     saga_step: compensate_task_a001
 - id: TASK.08.15.a002
   type: task_action
-  title: "Phase 2B: CachePort, ValkeyCacheAdapter, Factory, Pooled LiteLLMAdapter & Core Cache Codec"
+  title: "Phase 2B-2: ValkeyCacheAdapter & Factory Wiring"
   action: apply_patch
   target_file: src/engramory/adapters/dev/cache_valkey.py
   target_files: &id002
-  - src/engramory/ports/cache.py
   - src/engramory/adapters/dev/__init__.py
   - src/engramory/adapters/dev/cache_valkey.py
-  - src/engramory/adapters/dev/llm_litellm.py
   - src/engramory/adapters/factory.py
-  - src/engramory/core/memory_cache.py
   depends_on:
   - TASK.08.15.a001
-  command: uv run pytest -q tests/unit/test_no_vendor_imports.py tests/unit/test_llm_litellm.py
-  compensation: git checkout 872319e -- src/engramory/ports/cache.py src/engramory/adapters/ src/engramory/core/memory_cache.py
+  command: uv run pytest -q tests/unit/test_no_vendor_imports.py tests/unit/test_plan027_phase2_unit.py
+  compensation: git checkout 94cc335 -- src/engramory/adapters/
   properties:
     session: 1
-    execution_status: PENDING
+    execution_status: DONE
     target_files: *id002
 - id: TASK.08.15.a002_rollback
   type: task_action
-  title: Rollback Phase 2B CacheAdapter & LiteLLMAdapter
+  title: Rollback Phase 2B-2 ValkeyCacheAdapter
   action: run_script
   target_file: src/engramory/adapters/dev/cache_valkey.py
   target_files: *id002
-  command: git checkout 872319e -- src/engramory/ports/cache.py src/engramory/adapters/ src/engramory/core/memory_cache.py
+  command: git checkout 94cc335 -- src/engramory/adapters/
   properties:
     saga_step: compensate_task_a002
 - id: TASK.08.15.a003
   type: task_action
-  title: "Phase 2C: Wire 3-Tier Cache & L1 Across AccessSurface, Repository, Distillation, Runner, MCP & CLI"
+  title: "Phase 2B-3: Wire 3-Tier Cache & L1 Across AccessSurface, Repository, Workers, MCP & CLI"
   action: apply_patch
   target_file: src/engramory/access/surface.py
   target_files: &id003
@@ -150,23 +127,23 @@ nodes:
   depends_on:
   - TASK.08.15.a002
   command: uv run pytest -q tests/unit/test_plan027_phase2_unit.py tests/security/test_failclosed.py
-  compensation: git checkout 872319e -- src/engramory/access/ src/engramory/core/ src/engramory/workers/ src/engramory/mcp/ src/engramory/cli.py
+  compensation: git checkout 94cc335 -- src/engramory/access/ src/engramory/core/ src/engramory/workers/ src/engramory/mcp/ src/engramory/cli.py
   properties:
     session: 1
-    execution_status: PENDING
+    execution_status: DONE
     target_files: *id003
 - id: TASK.08.15.a003_rollback
   type: task_action
-  title: Rollback Phase 2C Surface/Workers/MCP/CLI
+  title: Rollback Phase 2B-3 Surface/Workers/MCP/CLI
   action: run_script
   target_file: src/engramory/access/surface.py
   target_files: *id003
-  command: git checkout 872319e -- src/engramory/access/ src/engramory/core/ src/engramory/workers/ src/engramory/mcp/ src/engramory/cli.py
+  command: git checkout 94cc335 -- src/engramory/access/ src/engramory/core/ src/engramory/workers/ src/engramory/mcp/ src/engramory/cli.py
   properties:
     saga_step: compensate_task_a003
 - id: TASK.08.15.a004
   type: task_action
-  title: "Phase 2D: Ephemeral Valkey Fixture, Unit/Integration Cache Tests, Docs Sync & Full CI"
+  title: "Phase 2B-4: Ephemeral Valkey Fixture, Unit/Integration Cache Tests, Docs Sync & Full CI"
   action: apply_patch
   target_file: tests/integration/test_plan027_phase2_cache.py
   target_files: &id004
@@ -174,47 +151,42 @@ nodes:
   - docs/CORES.md
   - tests/conftest.py
   - tests/security/test_failclosed.py
-  - tests/unit/test_llm_litellm.py
-  - tests/unit/test_cli_and_surface_coverage.py
-  - tests/security/test_wave_p3_verification_perf_sdd.py
-  - tests/test_multimodal_extraction_and_graphrag.py
-  - tests/unit/test_plan027_phase1_unit.py
   - tests/unit/test_plan027_phase2_unit.py
   - tests/integration/test_plan027_phase2_cache.py
   depends_on:
   - TASK.08.15.a003
   command: task doctor && task check && task sdd:check && task ci
-  compensation: git checkout 872319e -- docs/ tests/
+  compensation: git checkout 94cc335 -- docs/ tests/
   properties:
     session: 1
-    execution_status: PENDING
+    execution_status: DONE
     target_files: *id004
 - id: TASK.08.15.a004_rollback
   type: task_action
-  title: Rollback Phase 2D Docs & Tests
+  title: Rollback Phase 2B-4 Docs & Tests
   action: run_script
   target_file: tests/integration/test_plan027_phase2_cache.py
   target_files: *id004
-  command: git checkout 872319e -- docs/ tests/
+  command: git checkout 94cc335 -- docs/ tests/
   properties:
     saga_step: compensate_task_a004
 edges:
 - from: CHG-015
   to: TASK.08.15.a001
   relation: authorized_by
-  notes: CHG-015 authorizes Phase 2A dependency & SDD baseline
+  notes: CHG-015 authorizes Phase 2B-1 dependency & CHG-015 baseline
 - from: CHG-015
   to: TASK.08.15.a002
   relation: authorized_by
-  notes: CHG-015 authorizes Phase 2B CachePort, ValkeyCacheAdapter, pooled LiteLLMAdapter & core cache module
+  notes: CHG-015 authorizes Phase 2B-2 ValkeyCacheAdapter & factory wiring
 - from: CHG-015
   to: TASK.08.15.a003
   relation: authorized_by
-  notes: CHG-015 authorizes Phase 2C 3-tier cache wiring across surface, repository, workers, MCP, CLI
+  notes: CHG-015 authorizes Phase 2B-3 3-tier cache wiring across surface, repository, workers, MCP, CLI
 - from: CHG-015
   to: TASK.08.15.a004
   relation: authorized_by
-  notes: CHG-015 authorizes Phase 2D verification suites & docs sync
+  notes: CHG-015 authorizes Phase 2B-4 verification suites & docs sync
 - from: TASK.08.15.a002
   to: TASK.08.15.a001
   relation: verifies

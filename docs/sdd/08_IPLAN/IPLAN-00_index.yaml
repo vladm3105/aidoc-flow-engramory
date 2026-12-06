@@ -196,13 +196,13 @@ registry:
       title: "Near-Real-Time Valkey Memory Cache & Pooled LiteLLMAdapter"
       source_spec: "@spec: SPEC-06"
       scope: "CachePort + fail-open ValkeyCacheAdapter, lazy httpx.AsyncClient pooling in LiteLLMAdapter, Tier-1 L1 working-memory buffer with PG fallback, Tier-2 float32 query embedding cache, Tier-3 nonce-epoch L2/L0 read cache and L3 profile cache"
-      status: "In-Progress"
+      status: "Completed"
       status_date: "2026-12-06"
       complexity: 4
       session_count: 1
-      sessions_completed: 0
-      files_declared: 38
-      files_done: 13
+      sessions_completed: 1
+      files_declared: 24
+      files_done: 24
       skipped: []
       depends_on: ["IPLAN-14"]
 
