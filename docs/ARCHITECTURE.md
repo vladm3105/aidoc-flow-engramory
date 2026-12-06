@@ -12,7 +12,7 @@ watched_paths:
   - "src/engramory/ports/vector.py"
   - "src/engramory/access/surface.py"
   - "db/migrations/0001_init_memory.sql"
-last_verified: "2026-11-22"
+last_verified: "2026-12-06"
 ---
 
 # Engramory — Target Architecture
@@ -207,7 +207,7 @@ agent_profiles(
 consolidation_runs(id, agent_id, started_at, finished_at, stats jsonb)
 ```
 
-(The schema block spans migrations `0001`–`0011`. Migration `0003` adds `episodes.content_hash`, `memories.status/source_trust/ts_lex`, `memory_retrievals`, `audit_records`, and L0 `kb_sections`; migration `0009` scopes `agent_profiles` by `(tenant_id, agent_id)`; migration `0010` adds `kb_blobs`, `kb_blob_chunks`, `kb_blob_chunks_large`, and multimodal columns on `kb_sections`; migration `0011` (`CHG-010`) enables `FORCE ROW LEVEL SECURITY` with `app.tenant_id` GUC isolation across all 14 tenant tables, provisions `engramory_app` / `engramory_worker` non-owner roles, converts `v_ambient_memory_active` to `security_invoker = true`, enforces composite `(tenant_id, doc_id, step_uid)` keys, and pairs with scoped `VectorPort.delete(tenant_id)` / `GraphPort` filters and FastAPI MCP Bearer transport.)
+(The schema block spans migrations `0001`–`0014`. Migration `0003` adds `episodes.content_hash`, `memories.status/source_trust/ts_lex`, `memory_retrievals`, `audit_records`, and L0 `kb_sections`; migration `0009` scopes `agent_profiles` by `(tenant_id, agent_id)`; migration `0010` adds `kb_blobs`, `kb_blob_chunks`, `kb_blob_chunks_large`, and multimodal columns on `kb_sections`; migration `0011` (`CHG-010`) enables `FORCE ROW LEVEL SECURITY` with `app.tenant_id` GUC isolation across canonical tenant tables and provisions `engramory_app` / `engramory_worker` non-owner roles; migration `0014` (`CHG-014`) adds `(tenant_id, agent_id, episode_id)` lookup + unique variant indexes plus RLS-hardened `memory_usage_stats` and `distillation_leases` tables.)
 
 Because `content_raw` and `provenance` are always kept and `embedding` is marked regenerable, **the brain survives any model or platform migration** — you re-embed from `content_raw`, you don't re-architect.
 
@@ -226,8 +226,8 @@ Nexus's existing Trading `learning:` block (`post_trade_review`, `meta_review_fr
 Engramory's primary storage and retrieval spine is implemented **natively in PostgreSQL** (migration 0003):
 
 - **Native storage & indexing:** `memories` table with `VECTOR` embeddings, generated `ts_lex` full-text search GIN index, and partial indexes for active valid memories.
-- **Native hybrid retrieval:** `kb_sections` (`Repository.search_kb_sections`) executes 3-leg Reciprocal Rank Fusion combining dense vector cosine similarity, sparse full-text `ts_lex` lexical ranking, and substring matching, while `Repository.get_memories` ranks scoped `memories` by cosine distance, substring boost, and recency (`valid_from DESC`) (SPEC-03).
-- **Native distillation:** Built-in in-process reflection worker (`engramory memory distill`) projecting raw episodes into dense memories.
+- **Native hybrid retrieval:** `kb_sections` (`Repository.search_kb_sections`) executes 3-leg Reciprocal Rank Fusion combining dense vector cosine similarity, sparse full-text `ts_lex` lexical ranking, and substring matching, while `Repository.get_memories_scored` ranks scoped `memories` using weighted vector similarity, lexical rank, `confidence`, `source_trust` priors, and type-differentiated recency decay across optional `memory_types` filters (SPEC-03).
+- **Native distillation & atomic supersession:** Built-in reflection worker (`engramory memory distill`) resolves configured Infiro/LiteLLM models dynamically (`brain_config` / `ENGRAMORY_DISTILLER_MODEL` / `ENGRAMORY_CHAT_MODEL` / `"chat"`), honors `type_hint`, and pairs with atomic `memory_supersede` lineage preservation.
 
 The cores define an optional `MemoryPort` for advanced distillation algorithms:
 

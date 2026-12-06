@@ -19,9 +19,9 @@ Both run on the **same PostgreSQL spine** and are reached through **one unified 
 | Trust | Inferred — needs confidence + safety screening (`source_trust`: `human`/`tool`/`agent`) | Authoritative, citable, versioned |
 | Write governance | Reflection + consolidation; injection/quarantine screening; `evidence_ref` for `memory_promote` and `agent_brain_import` | Governed write + evidence reference ([ADR-06](sdd/05_ADR/ADR-06_governed_write_failclosed.yaml)) |
 | Lifecycle | Distilled (multi-model `brain_variant`) → promoted → exported/offboarded or forgotten | Versioned, permanent (append-only) |
-| Schema | `episodes`, `memories`, `agent_profiles`, `consolidation_runs`, `memory_retrievals` | `kb_sections`, `kb_blobs`, `kb_blob_chunks`, `kb_blob_chunks_large` (migrations `0003`–`0010`) |
+| Schema | `episodes`, `memories`, `agent_profiles`, `consolidation_runs`, `memory_retrievals`, `memory_usage_stats`, `distillation_leases` | `kb_sections`, `kb_blobs`, `kb_blob_chunks`, `kb_blob_chunks_large` (migrations `0003`–`0014`) |
 | Scale profile | High-frequency append + per-variant reflection/compaction + specialist isolation | Massive document & multimodal corpora (`PDF`, `DOCX`, images, audio, `20 GB+` video) |
-| MCP / CLI tools | `memory add/search/feedback/forget/promote/distill`, `profile get/set/list/export-brain/import-brain/compare-brains/offboard` | `knowledge ingest/ingest-media/search/sync-git`, `sdd *`, `docs *` |
+| MCP / CLI tools | `memory add/search/feedback/forget/supersede/promote/distill`, `profile get/set/list/export-brain/import-brain/compare-brains/offboard` | `knowledge ingest/ingest-media/search/sync-git`, `sdd *`, `docs *` |
 | Code | `src/engramory/core/memory.py`, `src/engramory/workers/distillation.py` | `src/engramory/core/knowledge.py`, `src/engramory/core/extraction/` |
 
 Memory is **per-agent and cross-project** (L2 recalls lessons distilled in *other* projects) — not per-project only. Knowledge is **multi-tenant and scoped**, not a single global pool.

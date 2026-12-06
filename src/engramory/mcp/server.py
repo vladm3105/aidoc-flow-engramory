@@ -116,6 +116,16 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional specialist tag filter (e.g. stripe, oidc)",
                 },
+                "memory_types": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["episodic", "semantic", "procedural"],
+                    },
+                    "description": (
+                        "Optional memory types filter (episodic, semantic, procedural)"
+                    ),
+                },
                 "token_budget": {
                     "type": "integer",
                     "description": "Maximum tokens returned",
@@ -165,6 +175,13 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "brain_variant": {
                     "type": "string",
                     "description": "Optional brain variant tag",
+                },
+                "type_hint": {
+                    "type": "string",
+                    "enum": ["episodic", "semantic", "procedural"],
+                    "description": (
+                        "Optional non-authoritative hint for distillation type classification"
+                    ),
                 },
             },
             "required": ["content"],
@@ -251,9 +268,63 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             "properties": {
                 "memory_id": {"type": "string", "description": "Target memory ID"},
                 "reason": {"type": "string", "description": "Audit rationale for retirement"},
+                "superseded_by": {
+                    "type": "string",
+                    "description": "Optional replacement memory ID recorded in provenance",
+                },
             },
             "required": ["memory_id", "reason"],
         },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "memory_supersede",
+        "description": (
+            "Atomically supersede an active L2 memory with an updated replacement memory "
+            "and preserve supersedes lineage."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_memory_id": {
+                    "type": "string",
+                    "description": "Active memory ID being superseded",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Replacement distilled summary text",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Rationale for supersession (audited)",
+                },
+                "type": {
+                    "type": "string",
+                    "enum": ["episodic", "semantic", "procedural"],
+                    "description": "Optional replacement memory type override",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["agent", "project", "domain", "space"],
+                    "description": "Optional replacement visibility scope",
+                },
+                "confidence": {
+                    "type": "number",
+                    "description": "Optional replacement confidence in [0.0, 1.0]",
+                },
+                "brain_variant": {
+                    "type": "string",
+                    "description": "Optional brain variant tag",
+                },
+                "specializations": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional specialist tags for replacement memory",
+                },
+            },
+            "required": ["old_memory_id", "summary", "reason"],
+        },
+        "annotations": {"readOnlyHint": False},
     },
     {
         "name": "agent_profile_get",
@@ -1030,6 +1101,11 @@ class McpServer:
                     extra_mem_kwargs["brain_variant"] = str(arguments["brain_variant"])
                 if arguments.get("specialization"):
                     extra_mem_kwargs["specialization"] = str(arguments["specialization"])
+                if arguments.get("memory_types") is not None:
+                    raw_mtypes = arguments["memory_types"]
+                    if not isinstance(raw_mtypes, list):
+                        raise ValidationError("memory_types must be an array of strings")
+                    extra_mem_kwargs["memory_types"] = [str(t) for t in raw_mtypes]
                 hits = await self._surface.memory_search(
                     call_ctx,
                     query=arguments["query"],
@@ -1043,6 +1119,9 @@ class McpServer:
                         "memory_id": h.memory_id,
                         "summary": h.summary,
                         "score": h.score,
+                        "memory_type": getattr(h, "memory_type", "episodic"),
+                        "relevance_score": getattr(h, "relevance_score", h.score),
+                        "confidence": getattr(h, "confidence", 0.5),
                         "token_count": h.token_count,
                         "retrieval_id": h.retrieval_id,
                         **(
@@ -1067,6 +1146,8 @@ class McpServer:
                     ]
                 if arguments.get("brain_variant"):
                     add_kwargs["brain_variant"] = str(arguments["brain_variant"])
+                if arguments.get("type_hint") is not None:
+                    add_kwargs["type_hint"] = str(arguments["type_hint"])
                 ep_id = await self._surface.memory_add(
                     call_ctx,
                     content=arguments["content"],
@@ -1118,12 +1199,43 @@ class McpServer:
                 return {"content": [{"type": "text", "text": "Feedback recorded"}]}
 
             elif name == "memory_forget":
+                forget_kwargs: dict[str, Any] = {}
+                if arguments.get("superseded_by") is not None:
+                    forget_kwargs["superseded_by"] = str(arguments["superseded_by"])
                 await self._surface.memory_forget(
                     call_ctx,
                     memory_id=arguments["memory_id"],
                     reason=arguments["reason"],
+                    **forget_kwargs,
                 )
                 return {"content": [{"type": "text", "text": "Memory retired"}]}
+
+            elif name == "memory_supersede":
+                sup_kwargs: dict[str, Any] = {}
+                if arguments.get("type") is not None:
+                    sup_kwargs["type"] = str(arguments["type"])
+                if arguments.get("scope") is not None:
+                    sup_kwargs["scope"] = str(arguments["scope"])
+                if arguments.get("confidence") is not None:
+                    raw_conf = arguments["confidence"]
+                    if isinstance(raw_conf, bool) or not isinstance(raw_conf, int | float):
+                        raise ValidationError("confidence must be a number in [0.0, 1.0]")
+                    sup_kwargs["confidence"] = float(raw_conf)
+                if arguments.get("brain_variant") is not None:
+                    sup_kwargs["brain_variant"] = str(arguments["brain_variant"])
+                if arguments.get("specializations") is not None:
+                    raw_specs = arguments["specializations"]
+                    if not isinstance(raw_specs, list):
+                        raise ValidationError("specializations must be an array of strings")
+                    sup_kwargs["specializations"] = [str(s) for s in raw_specs if str(s)]
+                sup_res = await self._surface.memory_supersede(
+                    call_ctx,
+                    old_memory_id=str(arguments["old_memory_id"]),
+                    summary=str(arguments["summary"]),
+                    reason=str(arguments["reason"]),
+                    **sup_kwargs,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(sup_res, indent=2)}]}
 
             elif name == "memory_ingest_event":
                 ev_payload = arguments.get("event")

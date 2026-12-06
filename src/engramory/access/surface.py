@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -43,11 +44,13 @@ from engramory.access.authz import (
     authorize,
 )
 from engramory.core.models import (
+    MEMORY_TYPES,
     AgentProfile,
     Episode,
     KBDocument,
     KBRunbookStep,
     KBSection,
+    Memory,
     ValidationError,
     thaw_mapping,
     thaw_value,
@@ -58,7 +61,7 @@ from engramory.core.poisoning_guard import (
     sanitize_portable_text,
     sanitize_portable_value,
 )
-from engramory.core.repository import Repository, StoreUnavailable
+from engramory.core.repository import Repository, StoreUnavailable, normalize_memory_types
 from engramory.ports import GraphPort, LLMPort, StoragePort
 
 logger = logging.getLogger(__name__)
@@ -210,10 +213,13 @@ class MemoryHit:
 
     memory_id: str
     summary: str
-    score: float  # interim: stored confidence (fusion score arrives with SPEC-03)
+    score: float
     provenance: Mapping[str, Any]
     retrieval_id: str
     token_count: int
+    memory_type: str = "episodic"
+    relevance_score: float = 0.0
+    confidence: float = 0.5
 
 
 LAYER_ORDER: dict[str, int] = {
@@ -383,6 +389,7 @@ class AccessSurface:
         domain_id: str | None = None,
         brain_variant: str | None = None,
         specialization: str | None = None,
+        memory_types: Sequence[str] | None = None,
         k: int = 8,
         token_budget: int | None = DEFAULT_TOKEN_BUDGET,
         expand_graph: bool = False,
@@ -396,6 +403,7 @@ class AccessSurface:
         matching L0 canonical knowledge sections are fused into the token-budgeted
         response alongside L2 distilled memories.
         """
+        norm_types = normalize_memory_types(memory_types)
         target = TargetScope(tenant_id=tenant_id or ctx.tenant_id, scope=scope)
         await self._decide(ctx, "memory_search", target)
         eff_domain_id = await self._enforce_domain_boundary(ctx, "memory_search", domain_id)
@@ -409,21 +417,33 @@ class AccessSurface:
             except Exception:  # noqa: BLE001  # reason: embedding failure must fall back to lexical/recency retrieval
                 query_vec = None
         max_hits = max(1, min(k, MAX_K))
-        memories = await self._repo.get_memories(
-            tenant_id=target.tenant_id,
-            agent_id=ctx.agent_id,
-            project_id=ctx.project_id,
-            domain_id=eff_domain_id,
-            k=max_hits,
-            query=query,
-            query_vec=query_vec,
-            scopes=levels,
-            brain_variant=brain_variant,
-            specialization=specialization,
+        repo_query_kwargs: dict[str, Any] = {
+            "tenant_id": target.tenant_id,
+            "agent_id": ctx.agent_id,
+            "project_id": ctx.project_id,
+            "domain_id": eff_domain_id,
+            "k": max_hits,
+            "query": query,
+            "query_vec": query_vec,
+            "scopes": levels,
+            "brain_variant": brain_variant,
+            "specialization": specialization,
+        }
+        if norm_types is not None:
+            repo_query_kwargs["memory_types"] = norm_types
+        has_scored = (
+            isinstance(self._repo, Repository)
+            or "get_memories_scored" in type(self._repo).__dict__
+            or "get_memories_scored" in getattr(self._repo, "__dict__", {})
         )
-        kept: list[tuple[str, str, float, Mapping[str, Any], int]] = []
+        if has_scored:
+            scored_memories = await self._repo.get_memories_scored(**repo_query_kwargs)
+        else:
+            plain_memories = await self._repo.get_memories(**repo_query_kwargs)
+            scored_memories = [(m, float(m.confidence)) for m in plain_memories]
+        kept: list[tuple[str, str, float, Mapping[str, Any], int, str, float, float]] = []
         budget = token_budget
-        for memory in memories:
+        for memory, relevance in scored_memories:
             tokens = _token_count(memory.summary)
             if budget is not None:
                 if tokens > budget:
@@ -443,7 +463,19 @@ class AccessSurface:
                 )
                 if neighbors:
                     prov["related_entities"] = [n.get("id") for n in neighbors]
-            kept.append((memory.id, memory.summary, memory.confidence, prov, tokens))
+            rel_val = float(relevance)
+            kept.append(
+                (
+                    memory.id,
+                    memory.summary,
+                    rel_val,
+                    prov,
+                    tokens,
+                    memory.type,
+                    rel_val,
+                    float(memory.confidence),
+                )
+            )
         retrieval_ids = await self._repo.log_retrievals(
             memory_ids=[m[0] for m in kept],
             tenant_id=target.tenant_id,
@@ -458,10 +490,20 @@ class AccessSurface:
                 provenance=provenance,
                 retrieval_id=retrieval_id,
                 token_count=tokens,
+                memory_type=mtype,
+                relevance_score=rel_score,
+                confidence=conf,
             )
-            for (memory_id, summary, score, provenance, tokens), retrieval_id in zip(
-                kept, retrieval_ids, strict=True
-            )
+            for (
+                memory_id,
+                summary,
+                score,
+                provenance,
+                tokens,
+                mtype,
+                rel_score,
+                conf,
+            ), retrieval_id in zip(kept, retrieval_ids, strict=True)
         ]
         if include_knowledge and len(hits) < max_hits and (budget is None or budget > 0):
             kb_scope = "project" if scope == "agent" and "project" in ctx.scopes else scope
@@ -496,6 +538,9 @@ class AccessSurface:
                             provenance=kb_prov,
                             retrieval_id=f"kb-ret:{sec.id}",
                             token_count=tokens,
+                            memory_type="semantic",
+                            relevance_score=1.0,
+                            confidence=1.0,
                         )
                     )
                     if len(hits) >= max_hits:
@@ -645,11 +690,19 @@ class AccessSurface:
         domain_id: str | None = None,
         specializations: Sequence[str] | None = None,
         brain_variant: str | None = None,
+        type_hint: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> str:
         """Append an episode in the caller's scope (idempotent by content hash)."""
         if len(content.encode("utf-8")) > MAX_CONTENT_BYTES:
             raise ValueError(f"content exceeds {MAX_CONTENT_BYTES} bytes")
+        hint_clean: str | None = None
+        if type_hint is not None:
+            hint_clean = type_hint.strip().lower()
+            if hint_clean not in MEMORY_TYPES:
+                raise ValidationError(
+                    f"Unsupported type_hint {type_hint!r}; expected one of {sorted(MEMORY_TYPES)}"
+                )
         if metadata:
             _validate_metadata_size(metadata, "episode metadata")
         await self._decide(ctx, "memory_add", TargetScope(tenant_id=ctx.tenant_id, scope=scope))
@@ -674,6 +727,8 @@ class AccessSurface:
                 merged_meta["specializations"] = specs_clean
         if brain_variant is not None and brain_variant.strip():
             merged_meta["brain_variant"] = brain_variant.strip()
+        if hint_clean is not None:
+            merged_meta["type_hint"] = hint_clean
         try:
             vetted_content = inspect_memory_write(
                 content,
@@ -724,7 +779,14 @@ class AccessSurface:
             await self.audit_denial(ctx, "memory_feedback", f"out_of_scope: {exc}")
             raise AuthzError(f"memory_feedback: {exc}") from exc
 
-    async def memory_forget(self, ctx: ActorContext, memory_id: str, *, reason: str) -> None:
+    async def memory_forget(
+        self,
+        ctx: ActorContext,
+        memory_id: str,
+        *,
+        reason: str,
+        superseded_by: str | None = None,
+    ) -> None:
         """Retire a memory in the caller's authorized scope/ownership boundary."""
         await self._decide(
             ctx,
@@ -732,18 +794,180 @@ class AccessSurface:
             TargetScope(tenant_id=ctx.tenant_id, scope="agent"),
             note=reason,
         )
+        retire_kwargs: dict[str, Any] = {
+            "tenant_id": ctx.tenant_id,
+            "caller_agent_id": ctx.agent_id,
+            "caller_project_id": ctx.project_id,
+            "caller_domain_id": ctx.domain_id,
+            "allowed_scopes": sorted(ctx.scopes),
+        }
+        if superseded_by is not None:
+            retire_kwargs["superseded_by"] = superseded_by
+        if isinstance(self._repo, Repository) or superseded_by is not None:
+            retire_kwargs["reason"] = reason
         try:
             await self._repo.retire_memory(
                 memory_id,
+                **retire_kwargs,
+            )
+        except PermissionError as exc:
+            await self.audit_denial(ctx, "memory_forget", f"out_of_scope: {exc}")
+            raise AuthzError(f"memory_forget: {exc}") from exc
+
+    async def memory_supersede(
+        self,
+        ctx: ActorContext,
+        *,
+        old_memory_id: str,
+        summary: str,
+        reason: str,
+        type: str | None = None,
+        scope: str | None = None,
+        confidence: float | None = None,
+        brain_variant: str | None = None,
+        specializations: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically supersede an existing active memory with a replacement Memory."""
+        clean_summary = summary.strip()
+        clean_reason = reason.strip()
+        if not clean_summary:
+            raise ValidationError("memory_supersede summary must not be empty")
+        if len(clean_summary.encode("utf-8")) > MAX_CONTENT_BYTES:
+            raise ValidationError(f"summary exceeds {MAX_CONTENT_BYTES} bytes")
+        if not clean_reason:
+            raise ValidationError("memory_supersede reason must not be empty")
+
+        eff_type: str | None = None
+        if type is not None:
+            eff_type = type.strip().lower()
+            if eff_type not in MEMORY_TYPES:
+                raise ValidationError(
+                    f"Unsupported memory type {type!r}; expected one of {sorted(MEMORY_TYPES)}"
+                )
+        eff_conf: float | None = None
+        if confidence is not None:
+            eff_conf = float(confidence)
+            if not math.isfinite(eff_conf) or not (0.0 <= eff_conf <= 1.0):
+                raise ValidationError("confidence must be finite and within [0.0, 1.0]")
+
+        initial_scope = scope or "agent"
+        await self._decide(
+            ctx,
+            "memory_supersede",
+            TargetScope(tenant_id=ctx.tenant_id, scope=initial_scope),
+            note=clean_reason,
+        )
+        old_mem = await self._repo.get_memory(old_memory_id, tenant_id=ctx.tenant_id)
+        if old_mem is None or old_mem.valid_to is not None:
+            raise KeyError(old_memory_id)
+
+        eff_scope = scope or old_mem.scope
+        if scope is None and eff_scope != "agent":
+            await self._decide(
+                ctx,
+                "memory_supersede",
+                TargetScope(tenant_id=ctx.tenant_id, scope=eff_scope),
+                note=clean_reason,
+            )
+        eff_domain_id = await self._enforce_domain_boundary(
+            ctx, "memory_supersede", old_mem.domain_id or ctx.domain_id
+        )
+
+        try:
+            vetted_summary = inspect_memory_write(
+                clean_summary,
                 tenant_id=ctx.tenant_id,
+                writer_agent_id=ctx.agent_id,
+                target="memories",
+            )
+            vetted_reason = inspect_memory_write(
+                clean_reason,
+                tenant_id=ctx.tenant_id,
+                writer_agent_id=ctx.agent_id,
+                target="memories:supersede_reason",
+            )
+        except MemoryPoisoningError as exc:
+            await self.audit_denial(ctx, "memory_supersede", f"poisoning_rejected: {exc}")
+            raise GovernedWriteRejected(str(exc)) from exc
+
+        vec: Sequence[float] | None = None
+        emb_model = "none/interim-reflect"
+        emb_dims: int | None = None
+        if self._llm is not None:
+            try:
+                vecs = await self._llm.embed(texts=[vetted_summary])
+                if vecs and len(vecs[0]) == 1536:
+                    vec = vecs[0]
+                    emb_model = next(
+                        (
+                            val
+                            for attr in ("embed_model", "_embed_model", "_default_embed_model")
+                            if isinstance((val := getattr(self._llm, attr, None)), str)
+                            and val.strip()
+                        ),
+                        "text-embedding-3-small",
+                    )
+                    emb_dims = len(vec)
+            except Exception:  # noqa: BLE001  # reason: lexical retrieval works when embedder is unavailable
+                vec = None
+
+        old_prov = thaw_mapping(old_mem.provenance)
+        eff_variant = (
+            brain_variant.strip()
+            if isinstance(brain_variant, str) and brain_variant.strip()
+            else str(old_prov.get("brain_variant") or "default")
+        )
+        new_prov: dict[str, Any] = {
+            "distiller": "supersede-v1",
+            "brain_variant": eff_variant,
+            "supersedes": old_memory_id,
+            "supersede_reason": vetted_reason,
+        }
+        if specializations is not None:
+            specs = list(dict.fromkeys(str(s).strip() for s in specializations if str(s).strip()))
+            if specs:
+                new_prov["specializations"] = specs
+        elif isinstance(old_prov.get("specializations"), list):
+            new_prov["specializations"] = list(old_prov["specializations"])
+
+        replacement = Memory(
+            content_raw=vetted_summary,
+            summary=vetted_summary,
+            type=eff_type or old_mem.type,
+            embedding_model=emb_model,
+            embedding_dims=emb_dims,
+            provenance=new_prov,
+            confidence=eff_conf if eff_conf is not None else float(old_mem.confidence),
+            status="active",
+            source_trust="agent",
+            agent_id=old_mem.agent_id if eff_scope == "agent" else ctx.agent_id,
+            project_id=old_mem.project_id or ctx.project_id,
+            domain_id=eff_domain_id,
+            tenant_id=ctx.tenant_id,
+            scope=eff_scope,
+            supersedes=old_memory_id,
+        )
+        try:
+            new_id = await self._repo.supersede_memory(
+                old_memory_id,
+                replacement,
+                tenant_id=ctx.tenant_id,
+                embedding=vec,
+                reason=vetted_reason,
                 caller_agent_id=ctx.agent_id,
                 caller_project_id=ctx.project_id,
                 caller_domain_id=ctx.domain_id,
                 allowed_scopes=sorted(ctx.scopes),
             )
         except PermissionError as exc:
-            await self.audit_denial(ctx, "memory_forget", f"out_of_scope: {exc}")
-            raise AuthzError(f"memory_forget: {exc}") from exc
+            await self.audit_denial(ctx, "memory_supersede", f"out_of_scope: {exc}")
+            raise AuthzError(f"memory_supersede: {exc}") from exc
+        return {
+            "old_memory_id": old_memory_id,
+            "new_memory_id": new_id,
+            "type": replacement.type,
+            "scope": eff_scope,
+        }
 
     async def agent_profile_get(self, ctx: ActorContext) -> AgentProfile:
         """Load the caller's own L3 identity profile — never another agent's.
