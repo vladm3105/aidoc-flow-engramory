@@ -118,7 +118,90 @@ async def test_surface_ep_ret_rejection_and_memory_types_suppress_l1() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cold_cache_k1_window_matches_older_unreflected_episode() -> None:
+    newer_non_match = Episode(
+        id="ep-new-other",
+        agent_id="a1",
+        project_id="p1",
+        domain_id="core",
+        tenant_id="t1",
+        kind="note",
+        content_raw="Unrelated telemetry heartbeat",
+        metadata={"scope": "agent"},
+    )
+    older_match = Episode(
+        id="ep-old-match",
+        agent_id="a1",
+        project_id="p1",
+        domain_id="core",
+        tenant_id="t1",
+        kind="note",
+        content_raw="Postgres advisory lock deadlock troubleshooting guide",
+        metadata={"scope": "agent"},
+    )
+    seen_limits: list[int] = []
+
+    async def _fake_recent(**kwargs: object) -> list[Episode]:
+        lim = int(kwargs.get("limit", 0))  # type: ignore[arg-type]  # reason: kwargs dict[str, object] from AsyncMock
+        seen_limits.append(lim)
+        return [newer_non_match, older_match]
+
+    repo = AsyncMock()
+    repo.record_audit = AsyncMock()
+    repo.get_memories = AsyncMock(return_value=[])
+    repo.log_retrievals = AsyncMock(return_value=[])
+    repo.get_recent_unreflected_episodes = AsyncMock(side_effect=_fake_recent)
+
+    surface = AccessSurface(repo)
+    hits = await surface.memory_search(_CTX, "advisory lock deadlock", k=1)
+    assert seen_limits == [50]
+    assert len(hits) == 1 and hits[0].retrieval_id == "ep-ret:ep-old-match"
+
+
+@pytest.mark.asyncio
 async def test_memory_core_and_cli_parser_phase2() -> None:
+    class _MemCache:
+        def __init__(self) -> None:
+            self.kv: dict[str, bytes] = {}
+            self.lists: dict[str, list[bytes]] = {}
+            self.sets: dict[str, set[str]] = {}
+
+        async def get(self, *, key: str) -> bytes | None:
+            return self.kv.get(key)
+
+        async def set(self, *, key: str, value: bytes, ttl_seconds: int | None = None) -> None:
+            del ttl_seconds
+            self.kv[key] = value
+
+        async def incr(self, *, key: str) -> int:
+            val = int(self.kv.get(key, b"0").decode("ascii")) + 1
+            self.kv[key] = str(val).encode("ascii")
+            return val
+
+        async def set_nx(self, *, key: str, value: bytes, ttl_seconds: int | None = None) -> bool:
+            del ttl_seconds
+            if key in self.kv:
+                return False
+            self.kv[key] = value
+            return True
+
+        async def lpush_capped(
+            self, *, key: str, value: bytes, max_len: int, ttl_seconds: int
+        ) -> None:
+            del ttl_seconds
+            items = self.lists.setdefault(key, [])
+            items.insert(0, value)
+            del items[max_len:]
+
+        async def expire(self, *, key: str, ttl_seconds: int) -> None:
+            del key, ttl_seconds
+
+        async def sadd(
+            self, *, key: str, members: list[str] | tuple[str, ...], ttl_seconds: int | None = None
+        ) -> None:
+            del ttl_seconds
+            self.sets.setdefault(key, set()).update(members)
+
     repo = AsyncMock()
     repo.add_episode = AsyncMock(return_value="ep-c1")
     repo.get_memories = AsyncMock(
@@ -144,12 +227,21 @@ async def test_memory_core_and_cli_parser_phase2() -> None:
     )
 
     llm = AsyncMock()
+    llm.embed_model = "embed"
     llm.embed = AsyncMock(return_value=[[0.1] * 1536])
-    core = MemoryCore(repo, llm=llm)
+    mem_cache = _MemCache()
+    core = MemoryCore(repo, llm=llm, cache=mem_cache)  # type: ignore[arg-type]  # reason: minimal async cache double
     assert await core.add_episode(agent_id="a1", content="hello", tenant_id="t1") == "ep-c1"
-    rows = await core.search(query="sum", agent_id="a1", tenant_id="t1")
-    assert len(rows) == 1
+    assert any(k.startswith("eng:l1:") for k in mem_cache.lists)
+    epoch_before = [v for k, v in mem_cache.kv.items() if k.startswith("eng:epoch:")][0]
+
+    rows1 = await core.search(query="sum", agent_id="a1", tenant_id="t1")
+    rows2 = await core.search(query="sum", agent_id="a1", tenant_id="t1")
+    assert len(rows1) == 1 and len(rows2) == 1
+    assert llm.embed.await_count == 1
     assert (await core.consolidate(agent_id="a1", tenant_id="t1"))["merged"] == 1
+    epoch_after = [v for k, v in mem_cache.kv.items() if k.startswith("eng:epoch:")][0]
+    assert int(epoch_after.decode("ascii")) == int(epoch_before.decode("ascii")) + 1
 
     parser = _build_parser()
     ns_recent = parser.parse_args(["memory", "recent", "--session-id", "s1", "--limit", "10"])

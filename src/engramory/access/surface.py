@@ -360,7 +360,7 @@ class AccessSurface:
                 brain_variant=brain_variant,
                 specialization=specialization,
                 session_id=session_id,
-                limit=limit,
+                limit=min(100, max(limit, 50)),
             )
             records = [
                 episode_to_l1_record(episode_id=str(ep.id), episode=ep)

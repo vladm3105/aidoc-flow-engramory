@@ -297,9 +297,12 @@ async def run_worker_loop(
                         _touch_heartbeat(heartbeat_path)
     finally:
         for adapter in (cache, llm, events, storage, vector, repo):
-            if adapter is not None and hasattr(adapter, "close"):
+            if adapter is None:
+                continue
+            closer = getattr(adapter, "close", None) or getattr(adapter, "aclose", None)
+            if closer is not None:
                 try:
-                    res = adapter.close()
+                    res = closer()
                     if inspect.isawaitable(res):
                         await res
                 except Exception as exc:  # noqa: BLE001  # reason: cleanup must not mask worker exit

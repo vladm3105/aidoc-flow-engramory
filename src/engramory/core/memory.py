@@ -134,14 +134,7 @@ class MemoryCore:
         else:
             raise ValidationError(f"Unsupported memory search scope: {scope!r}")
 
-        query_vec: Sequence[float] | None = None
-        if self._llm is not None and query.strip():
-            try:
-                vecs = await self._llm.embed(texts=[query])
-                if vecs:
-                    query_vec = vecs[0]
-            except Exception:  # noqa: S110, BLE001  # reason: lexical search remains functional when embedder is unavailable
-                query_vec = None
+        query_vec = await self._embed_query_cached(query)
 
         repo_kwargs: dict[str, Any] = {
             "tenant_id": tid,
