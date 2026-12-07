@@ -86,6 +86,7 @@ from engramory.core.models import (
     thaw_mapping,
     thaw_value,
 )
+from engramory.core.otel import get_telemetry
 from engramory.core.poisoning_guard import (
     MemoryPoisoningError,
     inspect_memory_write,
@@ -373,7 +374,10 @@ class AccessSurface:
         if self._cache is not None:
             cached = unpack_embedding_f32(await self._cache.get(key=ck))
             if cached is not None:
+                get_telemetry().record_counter("engramory.cache.hits", 1.0, {"tier": "embed"})
+                get_telemetry().record_counter("engramory.embed.cache_saved", 1.0)
                 return cached
+            get_telemetry().record_counter("engramory.cache.misses", 1.0, {"tier": "embed"})
         try:
             vecs = await self._llm.embed(texts=[query])
             if vecs and len(vecs[0]) == EMBEDDING_DIMS:
@@ -611,6 +615,9 @@ class AccessSurface:
             if (l2_ck is not None and self._cache is not None)
             else None
         )
+        if l2_ck is not None and self._cache is not None:
+            metric = "engramory.cache.hits" if kept is not None else "engramory.cache.misses"
+            get_telemetry().record_counter(metric, 1.0, {"tier": "l2"})
         query_vec: Sequence[float] | None = None
         budget = token_budget
         if kept is None:
@@ -1420,6 +1427,9 @@ class AccessSurface:
         profile = (
             deserialize_profile(await self._cache.get(key=pk)) if self._cache is not None else None
         )
+        if self._cache is not None:
+            metric = "engramory.cache.hits" if profile is not None else "engramory.cache.misses"
+            get_telemetry().record_counter(metric, 1.0, {"tier": "profile"})
         if profile is None:
             profile = await self._repo.get_agent_profile(ctx.agent_id, tenant_id=ctx.tenant_id)
             if profile is not None and self._cache is not None:
@@ -3154,7 +3164,9 @@ class AccessSurface:
         if l0_ck is not None and self._cache is not None:
             cached_kb = deserialize_kb_sections(await self._cache.get(key=l0_ck))
             if cached_kb is not None:
+                get_telemetry().record_counter("engramory.cache.hits", 1.0, {"tier": "l0"})
                 return cached_kb
+            get_telemetry().record_counter("engramory.cache.misses", 1.0, {"tier": "l0"})
 
         eff_vec = query_vec
         if eff_vec is None:

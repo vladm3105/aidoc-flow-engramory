@@ -115,6 +115,11 @@ The **Knowledge core** and **Memory core** are two *bounded cores of one platfor
 - **Multi-Worker Leases & Event Wake (`G4`, `G11`):** `reflect()` coordinates via Valkey `NX EX 120` lease (`eng:lock:reflect:<hash>`) with PostgreSQL `distillation_leases` fallback, `consolidate_memories()` guards concurrent runs with `pg_try_advisory_xact_lock`, `workers/runner.py` subscribes concurrently to `engramory.reflect.wake.>` (2s debounce) while wiring `GraphPort`, and `memory_distill` exposes a self-scoped 60s cooldown MCP/surface trigger.
 - **Async Read-Path Telemetry (`G12`):** `AccessSurface.memory_search()` mints in-process RFC 9562 UUIDv7 `retrieval_id`s through `RetrievalTelemetryBatcher`, batching idempotent `memory_retrievals` + `memory_usage_stats` flushes (`ON CONFLICT (id) DO NOTHING`, zero `UPDATE memories` row locks) and deterministically awaiting `flush_for_retrieval()` before `memory_feedback`.
 
+### PLAN-027 Phase 4: 24x7 Production Hardening (`CHG-017`)
+
+- **Event-Driven SSE & Cross-Replica Valkey Relay (`G13`):** `sse_endpoint` (`src/engramory/mcp/server.py`) replaces `0.1s` task polling with single-task `asyncio.wait(..., timeout=15.0)` keepalive streaming (`: keepalive\n\n`), enforces `ENGRAMORY_MAX_SSE_SESSIONS` (`256`) + idle eviction (`HTTP 503`), and validates `eng:sse:meta:{session_id}` principal ownership before `eng:sse:{session_id}` Pub/Sub relay (`HTTP 403` / `-32003` on mismatch).
+- **FK-Safe Retention & Adapter Resilience (`G14`):** Migration `0015` adds retention indexes (`idx_memories_tenant_superseded_valid_to`, `idx_memory_retrievals_tenant_retrieved_at`) and `fk_memories_supersedes` (`ON DELETE SET NULL`), paired with throttled bounded `Repository.prune_retention_batch()` sweeps that preserve multi-variant pending episodes, active `semantic`/`procedural` memories, and `audit_records`. `ValkeyCacheAdapter` enforces zero-Lua `MULTI/EXEC` ZSET sliding-window rate limits (`HTTP 429` / `-32029` + `Retry-After`), `CircuitBreaker` guards `LiteLLMAdapter` and `Neo4jGraphAdapter` (failing over to PostgreSQL CTE), and dependency-free `OtlpTelemetry` exports `/v1/{metrics,traces}` over `httpx` alongside `/health` `valkey`/`nats` probes.
+
 ---
 
 ## The portability matrix (the heart of this design)

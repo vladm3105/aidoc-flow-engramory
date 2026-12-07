@@ -32,6 +32,7 @@ from engramory.core.models import (
     Memory,
     thaw_mapping,
 )
+from engramory.core.otel import get_telemetry
 from engramory.core.poisoning_guard import MemoryPoisoningError, inspect_memory_write
 from engramory.core.repository import Repository
 from engramory.ports import CachePort, GraphPort, LLMPort, VectorPort
@@ -129,6 +130,9 @@ async def _synthesize_with_llm(
         raw = await chat_fn(messages=messages, model=distiller_model)
     except Exception as exc:  # noqa: BLE001  # reason: graceful fallback to verbatim episode distillation when chat fails
         _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        get_telemetry().record_counter(
+            "engramory.distillation.fallbacks", 1.0, {"reason": "chat_error"}
+        )
         logger.warning(
             "LLM distillation chat() failed (model=%s, fallback_count=%d): %s",
             distiller_model,
@@ -138,6 +142,9 @@ async def _synthesize_with_llm(
         return {}
     if not isinstance(raw, str) or not raw.strip():
         _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        get_telemetry().record_counter(
+            "engramory.distillation.fallbacks", 1.0, {"reason": "empty_response"}
+        )
         logger.warning(
             "LLM distillation chat() returned empty/non-str (model=%s, fallback_count=%d)",
             distiller_model,
@@ -149,6 +156,9 @@ async def _synthesize_with_llm(
         parsed = json.loads(cleaned)
     except ValueError as exc:
         _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        get_telemetry().record_counter(
+            "engramory.distillation.fallbacks", 1.0, {"reason": "invalid_json"}
+        )
         logger.warning(
             "LLM distillation chat() returned invalid JSON (model=%s, fallback_count=%d): %s",
             distiller_model,
@@ -165,6 +175,9 @@ async def _synthesize_with_llm(
     )
     if not isinstance(items, list):
         _FALLBACK_COUNTERS["llm_chat_fallbacks"] += 1
+        get_telemetry().record_counter(
+            "engramory.distillation.fallbacks", 1.0, {"reason": "missing_items"}
+        )
         logger.warning(
             "LLM distillation JSON missing list or 'items' key (model=%s, fallback_count=%d)",
             distiller_model,

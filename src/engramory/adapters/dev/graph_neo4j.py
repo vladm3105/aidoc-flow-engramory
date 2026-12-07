@@ -6,15 +6,19 @@ PostgreSQL remains the canonical source of truth for entities and relations.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any, TypeVar
 
 from neo4j import AsyncDriver, AsyncGraphDatabase
 
+from engramory.core.circuit_breaker import CircuitBreaker, CircuitOpenError
 from engramory.core.models import ValidationError
+
+_T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +119,10 @@ class Neo4jGraphAdapter:
         uri: str | None = None,
         auth: tuple[str, str] | None = None,
         driver: AsyncDriver | None = None,
+        *,
+        circuit_breaker: CircuitBreaker | None = None,
+        cb_failure_threshold: int | None = None,
+        cb_recovery_timeout_sec: float | None = None,
     ) -> None:
         resolved_uri = (
             uri or os.getenv("ENGRAMORY_GRAPH_URL") or os.getenv("NEO4J_URI") or DEFAULT_NEO4J_URI
@@ -134,6 +142,35 @@ class Neo4jGraphAdapter:
         )
         self._auth: tuple[str, str] = (user, password)
         self._driver = driver or AsyncGraphDatabase.driver(self._uri, auth=self._auth)
+        thresh = (
+            int(cb_failure_threshold)
+            if cb_failure_threshold is not None
+            else int(os.getenv("ENGRAMORY_GRAPH_CB_THRESHOLD", "5"))
+        )
+        reset_sec = (
+            float(cb_recovery_timeout_sec)
+            if cb_recovery_timeout_sec is not None
+            else float(os.getenv("ENGRAMORY_GRAPH_CB_RESET_SEC", "30.0"))
+        )
+        self._breaker = circuit_breaker or CircuitBreaker(
+            "neo4j",
+            failure_threshold=thresh,
+            recovery_timeout_sec=reset_sec,
+        )
+
+    async def _exec_cb(self, fn: Callable[[], Awaitable[_T]]) -> _T:
+        if not self._breaker.allow_request():
+            raise CircuitOpenError("Neo4jGraphAdapter circuit breaker is open")
+        try:
+            result = await fn()
+        except asyncio.CancelledError:
+            self._breaker.record_cancelled()
+            raise
+        except Exception:
+            self._breaker.record_failure()
+            raise
+        self._breaker.record_success()
+        return result
 
     async def close(self) -> None:
         """Close the underlying Neo4j driver connection pool."""
@@ -194,17 +231,21 @@ class Neo4jGraphAdapter:
             ELSE []
         END | SET n{label_str})
         """
-        async with self._driver.session() as session:
-            await session.run(
-                query,
-                {
-                    "uid": node_uid,
-                    "id": id,
-                    "tenant_id": tenant_id,
-                    "project_id": project_id,
-                    "props": clean_props,
-                },
-            )
+
+        async def _run() -> None:
+            async with self._driver.session() as session:
+                await session.run(
+                    query,
+                    {
+                        "uid": node_uid,
+                        "id": id,
+                        "tenant_id": tenant_id,
+                        "project_id": project_id,
+                        "props": clean_props,
+                    },
+                )
+
+        await self._exec_cb(_run)
 
     async def upsert_edge(
         self,
@@ -239,19 +280,23 @@ class Neo4jGraphAdapter:
                 ELSE {{}}
             END
         """
-        async with self._driver.session() as session:
-            await session.run(
-                query,
-                {
-                    "src_uid": src_uid,
-                    "dst_uid": dst_uid,
-                    "src": src,
-                    "dst": dst,
-                    "tenant_id": tenant_id,
-                    "project_id": project_id,
-                    "props": clean_props,
-                },
-            )
+
+        async def _run() -> None:
+            async with self._driver.session() as session:
+                await session.run(
+                    query,
+                    {
+                        "src_uid": src_uid,
+                        "dst_uid": dst_uid,
+                        "src": src,
+                        "dst": dst,
+                        "tenant_id": tenant_id,
+                        "project_id": project_id,
+                        "props": clean_props,
+                    },
+                )
+
+        await self._exec_cb(_run)
 
     async def neighbors(
         self,
@@ -306,17 +351,21 @@ class Neo4jGraphAdapter:
                 agent_id=agent_id,
             ),
         }
-        async with self._driver.session() as session:
-            result = await session.run(query, params)
-            records = await result.data()
-            return [
-                {
-                    "id": record["id"],
-                    "labels": [lbl for lbl in record["labels"] if lbl != "Entity"],
-                    "properties": _safe_neo4j_record_props(record, tenant_id=tenant_id),
-                }
-                for record in records
-            ]
+
+        async def _run() -> list[Mapping[str, Any]]:
+            async with self._driver.session() as session:
+                result = await session.run(query, params)
+                records = await result.data()
+                return [
+                    {
+                        "id": record["id"],
+                        "labels": [lbl for lbl in record["labels"] if lbl != "Entity"],
+                        "properties": _safe_neo4j_record_props(record, tenant_id=tenant_id),
+                    }
+                    for record in records
+                ]
+
+        return await self._exec_cb(_run)
 
     async def ancestors(
         self,
@@ -374,17 +423,21 @@ class Neo4jGraphAdapter:
                 agent_id=agent_id,
             ),
         }
-        async with self._driver.session() as session:
-            result = await session.run(query, params)
-            records = await result.data()
-            return [
-                {
-                    "id": record["id"],
-                    "labels": [lbl for lbl in record["labels"] if lbl != "Entity"],
-                    "properties": _safe_neo4j_record_props(record, tenant_id=tenant_id),
-                }
-                for record in records
-            ]
+
+        async def _run() -> list[Mapping[str, Any]]:
+            async with self._driver.session() as session:
+                result = await session.run(query, params)
+                records = await result.data()
+                return [
+                    {
+                        "id": record["id"],
+                        "labels": [lbl for lbl in record["labels"] if lbl != "Entity"],
+                        "properties": _safe_neo4j_record_props(record, tenant_id=tenant_id),
+                    }
+                    for record in records
+                ]
+
+        return await self._exec_cb(_run)
 
     async def descendants(
         self,
@@ -442,17 +495,21 @@ class Neo4jGraphAdapter:
                 agent_id=agent_id,
             ),
         }
-        async with self._driver.session() as session:
-            result = await session.run(query, params)
-            records = await result.data()
-            return [
-                {
-                    "id": record["id"],
-                    "labels": [lbl for lbl in record["labels"] if lbl != "Entity"],
-                    "properties": _safe_neo4j_record_props(record, tenant_id=tenant_id),
-                }
-                for record in records
-            ]
+
+        async def _run() -> list[Mapping[str, Any]]:
+            async with self._driver.session() as session:
+                result = await session.run(query, params)
+                records = await result.data()
+                return [
+                    {
+                        "id": record["id"],
+                        "labels": [lbl for lbl in record["labels"] if lbl != "Entity"],
+                        "properties": _safe_neo4j_record_props(record, tenant_id=tenant_id),
+                    }
+                    for record in records
+                ]
+
+        return await self._exec_cb(_run)
 
     async def delete_node(
         self, *, id: str, tenant_id: str = "default", project_id: str | None = None
@@ -539,7 +596,11 @@ class Neo4jGraphAdapter:
         FOREACH (x IN nodes | DETACH DELETE x)
         RETURN cnt
         """
-        async with self._driver.session() as session:
-            result = await session.run(query, params)
-            rec = await result.single()
-            return int(rec["cnt"]) if rec and rec["cnt"] is not None else 0
+
+        async def _run() -> int:
+            async with self._driver.session() as session:
+                result = await session.run(query, params)
+                rec = await result.single()
+                return int(rec["cnt"]) if rec and rec["cnt"] is not None else 0
+
+        return await self._exec_cb(_run)

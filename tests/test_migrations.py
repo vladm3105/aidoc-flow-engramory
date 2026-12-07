@@ -25,6 +25,7 @@ def test_migrations_exist_and_ordered() -> None:
         "0012_wave_p1_cas_projects_and_dedup.sql",
         "0013_wave_p3_indexes_and_hygiene.sql",
         "0014_episode_index_and_usage_stats.sql",
+        "0015_retention_and_audit_hygiene.sql",
     ]
 
 
@@ -228,3 +229,18 @@ def test_migration_0014_episode_index_and_usage_stats() -> None:
     assert "DROP TABLE IF EXISTS public.memory_usage_stats;" in down_sql
     assert "DROP INDEX IF EXISTS uq_memories_episode_variant;" in down_sql
     assert "DROP INDEX IF EXISTS idx_memories_tenant_agent_episode_id;" in down_sql
+
+
+def test_migration_0015_retention_and_audit_hygiene() -> None:
+    """0015 adds retention indexes and ON DELETE SET NULL supersedes FK."""
+    sql = (MIGRATIONS / "0015_retention_and_audit_hygiene.sql").read_text()
+    down_sql = (MIGRATIONS / "down" / "0015_retention_and_audit_hygiene.sql").read_text()
+    assert "BEGIN;" in sql and "SET LOCAL lock_timeout = '5s';" in sql and "COMMIT;" in sql
+    assert "BEGIN;" in down_sql and "SET LOCAL lock_timeout = '5s';" in down_sql
+    assert "idx_memories_tenant_superseded_valid_to" in sql
+    assert "idx_memory_retrievals_tenant_retrieved_at" in sql
+    assert "fk_memories_supersedes" in sql
+    assert "ON DELETE SET NULL" in sql
+    assert "DROP CONSTRAINT IF EXISTS fk_memories_supersedes" in down_sql
+    assert "DROP INDEX IF EXISTS idx_memory_retrievals_tenant_retrieved_at;" in down_sql
+    assert "DROP INDEX IF EXISTS idx_memories_tenant_superseded_valid_to;" in down_sql

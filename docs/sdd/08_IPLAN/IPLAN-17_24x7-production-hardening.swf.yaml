@@ -1,0 +1,287 @@
+# IPLAN-17_24x7-production-hardening.swf.yaml — Executable Implementation Plan (CNCF v0.8 DSL)
+# Authorizing CHG: CHG-017 | @spec: SPEC-01 | @tdd: TDD.01.04.d400
+
+doc_id: IPLAN-17
+title: "24x7 Production Hardening: SSE Event Gateway, Retention, Rate Limits & OTLP (PLAN-027 TASK-4 / pc-task-1454)"
+metadata:
+  id: IPLAN-17
+  title: "24x7 Production Hardening: SSE Event Gateway, Retention, Rate Limits & OTLP (PLAN-027 TASK-4 / pc-task-1454)"
+  status: Completed
+  version: '1.0'
+  authorizing_chg: CHG-017
+  schema_version: '1.0'
+  framework_version: 0.96.25
+  document_type: iplan-document
+  layer: 8
+  subtype: workflow
+  workflow_spec: CNCF-Serverless-Workflow-v0.8
+  author_persona: tech_lead
+  author_playbook: framework/playbooks/08_IPLAN/tech_lead.md
+  workflow_standard: CNCF-Serverless-Workflow-0.8
+  total_sections: 8
+  last_updated: '2026-12-06'
+  tags:
+  - iplan-document
+  - layer-8-artifact
+  - shared-architecture
+  - cncf-workflow
+document_control:
+  iplan_id: IPLAN-17
+  authorizing_chg: CHG-017
+  flow: sdd_to_code
+  flow_code: SDD2C
+  subtype: workflow
+  source_spec: '@spec: SPEC-01'
+  status: Completed
+  version: '1.0'
+  date_created: '2026-12-06T22:00:00'
+  last_updated: '2026-12-06T23:25:00'
+  author: Antigravity + Operator
+  complexity: 4
+  estimated_files: 29
+  session_count: 1
+file_manifest:
+  files:
+  - {"path":"docs/archive/CHG-017/SPEC-01_access_surface_v1.8.yaml","action":"CREATE","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/archive/CHG-017/SPEC-02_memory_store_v1.3.yaml","action":"CREATE","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/archive/CHG-017/SPEC-06_ports_portability_v1.5.yaml","action":"CREATE","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/sdd/06_SPEC/SPEC-01_access_surface.yaml","action":"MODIFY","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/sdd/06_SPEC/SPEC-02_memory_store.yaml","action":"MODIFY","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/sdd/06_SPEC/SPEC-06_ports_portability.yaml","action":"MODIFY","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/sdd/08_IPLAN/IPLAN-00_index.yaml","action":"MODIFY","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/sdd/08_IPLAN/IPLAN-17_24x7-production-hardening.swf.yaml","action":"CREATE","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/sdd/09_CHG/CHG-017_24x7-production-hardening.yaml","action":"CREATE","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"docs/sdd/graph/SLICE-17_24x7-production-hardening.graph.yaml","action":"CREATE","task_id":"TASK.08.17.a001","status":"DONE"}
+  - {"path":"db/migrations/0015_retention_and_audit_hygiene.sql","action":"CREATE","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"db/migrations/down/0015_retention_and_audit_hygiene.sql","action":"CREATE","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/ports/cache.py","action":"MODIFY","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/core/circuit_breaker.py","action":"CREATE","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/core/memory_cache.py","action":"MODIFY","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/core/otel.py","action":"CREATE","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/core/repository.py","action":"MODIFY","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/adapters/dev/cache_valkey.py","action":"MODIFY","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/adapters/dev/graph_neo4j.py","action":"MODIFY","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/adapters/dev/llm_litellm.py","action":"MODIFY","task_id":"TASK.08.17.a002","status":"DONE"}
+  - {"path":"src/engramory/access/surface.py","action":"MODIFY","task_id":"TASK.08.17.a003","status":"DONE"}
+  - {"path":"src/engramory/workers/distillation.py","action":"MODIFY","task_id":"TASK.08.17.a003","status":"DONE"}
+  - {"path":"src/engramory/workers/runner.py","action":"MODIFY","task_id":"TASK.08.17.a003","status":"DONE"}
+  - {"path":"src/engramory/mcp/server.py","action":"MODIFY","task_id":"TASK.08.17.a003","status":"DONE"}
+  - {"path":"docs/ARCHITECTURE.md","action":"MODIFY","task_id":"TASK.08.17.a004","status":"DONE"}
+  - {"path":"docs/OBSERVABILITY.md","action":"MODIFY","task_id":"TASK.08.17.a004","status":"DONE"}
+  - {"path":"tests/test_migrations.py","action":"MODIFY","task_id":"TASK.08.17.a004","status":"DONE"}
+  - {"path":"tests/unit/test_plan027_phase4_unit.py","action":"CREATE","task_id":"TASK.08.17.a004","status":"DONE"}
+  - {"path":"tests/perf/test_24x7_load.py","action":"CREATE","task_id":"TASK.08.17.a004","status":"DONE"}
+slices:
+  ref: docs/sdd/graph/SLICE-17_24x7-production-hardening.graph.yaml
+workflow:
+  id: IPLAN-17
+  name: plan027_phase4_24x7_production_hardening
+  specVersion: '0.8'
+  version: '1.0'
+  start: Step1_TaskA001SddArchiveAndBaseline
+  functions:
+  - name: runCommand
+    type: custom
+    operation: shell:exec
+  - name: remediateLayerFindings
+    type: custom
+    operation: sdd:remediate
+  - name: incrementCounter
+    type: custom
+    operation: metrics:counter
+  - name: sealDocumentBaseline
+    type: custom
+    operation: sdd:seal
+  - name: registerGraphBaselineNode
+    type: custom
+    operation: sdd:graph_register
+  - name: emitCloudEvent
+    type: custom
+    operation: cloudevent:emit
+  states:
+  - name: Step1_TaskA001SddArchiveAndBaseline
+    type: operation
+    metadata:
+      task_id: TASK.08.17.a001
+    compensatedBy: Rollback_TASK.08.17.a001
+    actions:
+    - name: applySddArchiveAndSpecUpdates
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: task sdd:check
+          task_id: TASK.08.17.a001
+    transition: Step2_TaskA002MigrationsBreakersOtelValkey
+  - name: Step2_TaskA002MigrationsBreakersOtelValkey
+    type: operation
+    metadata:
+      task_id: TASK.08.17.a002
+    compensatedBy: Rollback_TASK.08.17.a002
+    actions:
+    - name: implementBreakersOtelRateLimitAndRetention
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: uv run pytest -q tests/unit/test_no_vendor_imports.py tests/test_migrations.py tests/unit/test_plan027_phase4_unit.py
+          task_id: TASK.08.17.a002
+    transition: Step3_TaskA003SurfaceWorkersMcpSse
+  - name: Step3_TaskA003SurfaceWorkersMcpSse
+    type: operation
+    metadata:
+      task_id: TASK.08.17.a003
+    compensatedBy: Rollback_TASK.08.17.a003
+    actions:
+    - name: wireSseRelayRateLimitRetentionAndTelemetry
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: uv run pytest -q tests/unit/ tests/security/
+          task_id: TASK.08.17.a003
+    transition: Step4_TaskA004LoadTestsDocsAndCi
+  - name: Step4_TaskA004LoadTestsDocsAndCi
+    type: operation
+    metadata:
+      task_id: TASK.08.17.a004
+    compensatedBy: Rollback_TASK.08.17.a004
+    actions:
+    - name: verifyPhase4LoadTestsDocsAndCi
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: task doctor && task check && task sdd:check && task ci
+          task_id: TASK.08.17.a004
+    transition: EvaluateLayerConsistency
+  - name: EvaluateLayerConsistency
+    type: switch
+    dataConditions:
+    - condition: ${ .consistencyScore >= 1.0 }
+      transition: PassConsistencyGate
+    defaultCondition:
+      transition: EscalateToRemediation
+  - name: EscalateToRemediation
+    type: operation
+    actions:
+    - name: dispatchRemediationAction
+      functionRef:
+        refName: remediateLayerFindings
+        arguments:
+          layer: 08_IPLAN
+          documentId: IPLAN-17
+    transition: SealLayerDocumentBaseline
+  - name: PassConsistencyGate
+    type: operation
+    actions:
+    - name: logConsistencyPass
+      functionRef:
+        refName: incrementCounter
+        arguments:
+          metric: iplan_consistency_gate_pass
+          layer: 08_IPLAN
+          documentId: IPLAN-17
+    transition: SealLayerDocumentBaseline
+  - name: SealLayerDocumentBaseline
+    type: operation
+    actions:
+    - name: sealFrontmatterStatus
+      functionRef:
+        refName: sealDocumentBaseline
+        arguments:
+          documentId: IPLAN-17
+          layer: 08_IPLAN
+          targetStatus: Baselined
+          checksumAlgorithm: SHA-256
+    transition: RegisterSddGraphBaselineNode
+  - name: RegisterSddGraphBaselineNode
+    type: operation
+    actions:
+    - name: updateGraphNode
+      functionRef:
+        refName: registerGraphBaselineNode
+        arguments:
+          nodeType: IplanNode
+          nodeId: IPLAN-17
+          status: Baselined
+          lockIncomingEdges: true
+    transition: EmitLayerHandoffEvent
+  - name: EmitLayerHandoffEvent
+    type: operation
+    actions:
+    - name: publishCompletionEvent
+      functionRef:
+        refName: emitCloudEvent
+        arguments:
+          event: IplanApprovedEvent
+          iplan_id: IPLAN-17
+    end: true
+  - name: Rollback_TASK.08.17.a001
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA001
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 90932c8 -- docs/sdd/ && rm -rf docs/archive/CHG-017
+    end:
+      terminate: true
+  - name: Rollback_TASK.08.17.a002
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA002
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 90932c8 -- db/migrations/ src/engramory/ports/ src/engramory/core/ src/engramory/adapters/
+    end:
+      terminate: true
+  - name: Rollback_TASK.08.17.a003
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA003
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 90932c8 -- src/engramory/access/ src/engramory/workers/ src/engramory/mcp/
+    end:
+      terminate: true
+  - name: Rollback_TASK.08.17.a004
+    type: operation
+    usedForCompensation: true
+    actions:
+    - name: compensateTaskA004
+      functionRef:
+        refName: runCommand
+        arguments:
+          command: git checkout 90932c8 -- docs/ARCHITECTURE.md docs/OBSERVABILITY.md tests/
+    end:
+      terminate: true
+session_handoff:
+  current_phase: Completed
+  completed_states:
+  - Step1_TaskA001SddArchiveAndBaseline
+  - Step2_TaskA002MigrationsBreakersOtelValkey
+  - Step3_TaskA003SurfaceWorkersMcpSse
+  - Step4_TaskA004LoadTestsDocsAndCi
+  pending_states: []
+implementation_contracts:
+  provided:
+    contracts:
+    - { name: "HardenedProductionRuntime24x7", type: "RuntimeContract", note: "Event-driven SSE gateway + Valkey Pub/Sub session relay, Migration 0015 FK-safe retention, zero-Lua MULTI/EXEC ZSET rate limiting, LiteLLM/Neo4j CircuitBreakers, dependency-free httpx OtlpTelemetry, and /health Valkey/NATS/db_pool probe" }
+  consumed:
+    dependencies:
+    - { name: "AccessSurface", from: "@spec: SPEC-01", note: "AccessSurface + MCP gateway SSE & rate-limiting contracts" }
+    - { name: "MemoryStore", from: "@spec: SPEC-02", note: "Migration 0015 & bounded retention pruning" }
+    - { name: "PortsAndAdapters", from: "@spec: SPEC-06", note: "CachePort rate-limit/pubsub & adapter circuit breakers" }
+tdd_consistency:
+  summary: "Verified via tests/unit/test_plan027_phase4_unit.py, tests/perf/test_24x7_load.py, tests/test_migrations.py, and >=85% coverage gate."
+traceability:
+  upstream:
+  - '@spec: SPEC-01'
+  - '@spec: SPEC-02'
+  - '@spec: SPEC-06'
+  - '@tdd: TDD.01.04.d400'
+  downstream:
+  - '@doc: plans/PLAN-027_memory-integration-cache-and-24x7-readiness.md'
+  - '@test: tests/perf/test_24x7_load.py'
