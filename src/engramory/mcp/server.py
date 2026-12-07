@@ -60,6 +60,30 @@ logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_INLINE_BLOB_BYTES = 4 * 1024 * 1024
+_KNOWN_MCP_METHODS = frozenset(
+    {
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/read",
+        "resources/templates/list",
+        "prompts/list",
+        "prompts/get",
+        "logging/setLevel",
+    }
+)
+
+
+def _normalized_mcp_method(method_name: Any) -> str:
+    """Bucket JSON-RPC method names for bounded-cardinality telemetry labels."""
+    if isinstance(method_name, str) and method_name in _KNOWN_MCP_METHODS:
+        return method_name
+    return "other"
+
+
 _WRITE_TOOL_ACTIONS = frozenset(
     {
         "memory_add",
@@ -1976,16 +2000,43 @@ class McpServer:
         @asynccontextmanager
         async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
             _ = fastapi_app
-            yield
-            await get_telemetry().aclose()
-            close_tel = getattr(server_instance._surface, "_close_telemetry", None)
-            if callable(close_tel):
-                try:
-                    res_close = close_tel()
-                    if inspect.isawaitable(res_close):
-                        await res_close
-                except Exception as exc:  # noqa: BLE001  # reason: shutdown telemetry cleanup is best-effort
-                    logger.debug("Telemetry close ignored during HTTP shutdown: %s", exc)
+            export_interval = max(1.0, float(os.environ.get("OTEL_EXPORT_INTERVAL_SEC", "15.0")))
+            flush_stop = asyncio.Event()
+            flush_task: asyncio.Task[None] | None = None
+
+            async def _periodic_otel_flush() -> None:
+                while not flush_stop.is_set():
+                    try:
+                        await asyncio.wait_for(flush_stop.wait(), timeout=export_interval)
+                        break
+                    except TimeoutError:
+                        pass
+                    try:
+                        await get_telemetry().flush()
+                    except Exception as exc:  # noqa: BLE001  # reason: OTLP periodic flush must stay fail-open
+                        logger.debug("OTLP periodic flush skipped: %s", exc)
+
+            if get_telemetry().enabled:
+                flush_task = asyncio.create_task(_periodic_otel_flush())
+            try:
+                yield
+            finally:
+                flush_stop.set()
+                if flush_task is not None and not flush_task.done():
+                    flush_task.cancel()
+                    try:
+                        await flush_task
+                    except asyncio.CancelledError:
+                        pass
+                await get_telemetry().aclose()
+                close_tel = getattr(server_instance._surface, "_close_telemetry", None)
+                if callable(close_tel):
+                    try:
+                        res_close = close_tel()
+                        if inspect.isawaitable(res_close):
+                            await res_close
+                    except Exception as exc:  # noqa: BLE001  # reason: shutdown telemetry cleanup is best-effort
+                        logger.debug("Telemetry close ignored during HTTP shutdown: %s", exc)
 
         app = FastAPI(
             title="engramory-mcp",
@@ -1999,6 +2050,35 @@ class McpServer:
 
         def _cache_obj() -> Any:
             return getattr(server_instance._surface, "_cache", None)
+
+        async def _refresh_sse_meta(
+            sid: str,
+            *,
+            tenant_id: str,
+            agent_id: str,
+            auth_enabled: bool,
+        ) -> None:
+            cache_obj = _cache_obj()
+            if cache_obj is None or type(cache_obj).__module__.startswith("unittest.mock"):
+                return
+            c_set = getattr(cache_obj, "set", None)
+            if not callable(c_set):
+                return
+            meta_payload = json.dumps(
+                {
+                    "tenant_id": tenant_id,
+                    "agent_id": agent_id,
+                    "auth_enabled": auth_enabled,
+                }
+            ).encode("utf-8")
+            try:
+                await c_set(
+                    key=sse_meta_key(sid),
+                    value=meta_payload,
+                    ttl_seconds=int(sse_idle_timeout) + 60,
+                )
+            except Exception as exc:  # noqa: BLE001  # reason: cross-replica session metadata registration fails open
+                logger.debug("SSE meta cache set/refresh ignored: %s", exc)
 
         def _evict_idle_sessions(now_mono: float) -> None:
             stale_ids = [
@@ -2189,62 +2269,77 @@ class McpServer:
                 "owner": owner,
                 "tenant_id": req_ctx.tenant_id,
                 "last_active": now_mono,
+                "last_meta_refresh": now_mono,
             }
             sessions[session_id] = sess_entry
             get_telemetry().record_gauge("engramory.mcp.sse_active_sessions", float(len(sessions)))
 
             cache_obj = _cache_obj()
-            if cache_obj is not None and not type(cache_obj).__module__.startswith("unittest.mock"):
-                c_set = getattr(cache_obj, "set", None)
-                if callable(c_set):
-                    meta_payload = json.dumps(
-                        {
-                            "tenant_id": req_ctx.tenant_id,
-                            "agent_id": req_ctx.agent_id,
-                            "auth_enabled": bool(server_instance._auth_enabled),
-                        }
-                    ).encode("utf-8")
-                    try:
-                        await c_set(
-                            key=sse_meta_key(session_id),
-                            value=meta_payload,
-                            ttl_seconds=int(sse_idle_timeout) + 60,
-                        )
-                    except Exception as exc:  # noqa: BLE001  # reason: cross-replica session metadata registration fails open
-                        logger.debug("SSE meta cache set ignored: %s", exc)
+            await _refresh_sse_meta(
+                session_id,
+                tenant_id=req_ctx.tenant_id,
+                agent_id=req_ctx.agent_id,
+                auth_enabled=bool(server_instance._auth_enabled),
+            )
 
             async def event_generator() -> AsyncIterator[str]:
                 relay_task: asyncio.Task[None] | None = None
                 get_task: asyncio.Task[str] | None = None
                 stop_task: asyncio.Task[bool] | None = None
+                sub_ready: asyncio.Event | None = None
+                meta_refresh_interval = max(sse_idle_timeout / 2.0, 1.0)
                 if (
                     cache_obj is not None
                     and not type(cache_obj).__module__.startswith("unittest.mock")
                     and callable(getattr(cache_obj, "subscribe_channel", None))
                 ):
+                    sub_ready = asyncio.Event()
 
                     async def _relay_pubsub() -> None:
-                        sub_fn = getattr(cache_obj, "subscribe_channel", None)
-                        if not callable(sub_fn):
-                            return
-                        stream = sub_fn(channel=sse_channel_key(session_id))
-                        if not hasattr(stream, "__aiter__"):
-                            return
-                        async for raw_msg in stream:
-                            text = (
-                                raw_msg.decode("utf-8", errors="replace")
-                                if isinstance(raw_msg, bytes)
-                                else str(raw_msg)
-                            )
-                            sess_entry["last_active"] = time.monotonic()
+                        try:
+                            sub_fn = getattr(cache_obj, "subscribe_channel", None)
+                            if not callable(sub_fn):
+                                return
+                            accepts_ready = False
                             try:
-                                queue.put_nowait(text)
-                            except asyncio.QueueFull:
-                                break
+                                accepts_ready = (
+                                    "ready_event" in inspect.signature(sub_fn).parameters
+                                )
+                            except (ValueError, TypeError):
+                                accepts_ready = False
+                            ch = sse_channel_key(session_id)
+                            stream = (
+                                sub_fn(channel=ch, ready_event=sub_ready)
+                                if accepts_ready
+                                else sub_fn(channel=ch)
+                            )
+                            if not accepts_ready and sub_ready is not None:
+                                sub_ready.set()
+                            if not hasattr(stream, "__aiter__"):
+                                return
+                            async for raw_msg in stream:
+                                text = (
+                                    raw_msg.decode("utf-8", errors="replace")
+                                    if isinstance(raw_msg, bytes)
+                                    else str(raw_msg)
+                                )
+                                sess_entry["last_active"] = time.monotonic()
+                                try:
+                                    queue.put_nowait(text)
+                                except asyncio.QueueFull:
+                                    break
+                        finally:
+                            if sub_ready is not None and not sub_ready.is_set():
+                                sub_ready.set()
 
                     relay_task = asyncio.create_task(_relay_pubsub())
 
                 try:
+                    if sub_ready is not None:
+                        try:
+                            await asyncio.wait_for(sub_ready.wait(), timeout=0.5)
+                        except TimeoutError:
+                            logger.debug("SSE pubsub subscribe readiness timed out (fail-open)")
                     yield f"event: endpoint\ndata: /messages?session_id={session_id}\n\n"
                     shutdown_ev = getattr(app.state, "shutdown_event", None)
                     if isinstance(shutdown_ev, asyncio.Event):
@@ -2269,7 +2364,18 @@ class McpServer:
                             break
                         if get_task in done:
                             payload_text = get_task.result()
-                            sess_entry["last_active"] = time.monotonic()
+                            now_active = time.monotonic()
+                            sess_entry["last_active"] = now_active
+                            if (
+                                now_active - float(sess_entry.get("last_meta_refresh", 0.0))
+                            ) >= meta_refresh_interval:
+                                sess_entry["last_meta_refresh"] = now_active
+                                await _refresh_sse_meta(
+                                    session_id,
+                                    tenant_id=req_ctx.tenant_id,
+                                    agent_id=req_ctx.agent_id,
+                                    auth_enabled=bool(server_instance._auth_enabled),
+                                )
                             get_task = asyncio.create_task(queue.get())
                             yield f"event: message\ndata: {payload_text}\n\n"
                         else:
@@ -2475,7 +2581,19 @@ class McpServer:
                                     },
                                     status_code=403,
                                 )
+                            c_exp = getattr(cache_obj, "expire", None)
+                            if callable(c_exp) and not type(cache_obj).__module__.startswith(
+                                "unittest.mock"
+                            ):
+                                try:
+                                    await c_exp(
+                                        key=sse_meta_key(session_id),
+                                        ttl_seconds=int(sse_idle_timeout) + 60,
+                                    )
+                                except Exception as exc:  # noqa: BLE001  # reason: meta TTL refresh fails open
+                                    logger.debug("Remote SSE meta expire ignored: %s", exc)
 
+            metric_method = _normalized_mcp_method(method_name)
             t_start_ns = time.time_ns()
             try:
                 res = await server_instance.handle_request(req, ctx=req_ctx)
@@ -2484,13 +2602,13 @@ class McpServer:
                 otel.record_histogram(
                     "engramory.mcp.request_duration_ms",
                     (t_end_ns - t_start_ns) / 1_000_000.0,
-                    {"method": method_name or "unknown"},
+                    {"method": metric_method},
                 )
                 otel.record_span(
                     "mcp.http.request",
                     start_time_ns=t_start_ns,
                     end_time_ns=t_end_ns,
-                    attributes={"method": method_name, "tool": tool_name},
+                    attributes={"method": metric_method, "tool": tool_name},
                     status_ok=True,
                 )
                 if res is not None:
@@ -2518,7 +2636,7 @@ class McpServer:
                     "mcp.http.request",
                     start_time_ns=t_start_ns,
                     end_time_ns=t_end_ns,
-                    attributes={"method": method_name, "error": type(exc).__name__},
+                    attributes={"method": metric_method, "error": type(exc).__name__},
                     status_ok=False,
                 )
                 return JSONResponse(

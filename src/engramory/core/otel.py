@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MAX_PENDING_SPANS = 256
 _MAX_HISTOGRAM_SAMPLES = 512
+_MAX_METRIC_SERIES = 256
 
 
 def _env_enabled() -> bool:
@@ -77,6 +78,7 @@ class OtlpTelemetry:
         self._transport = transport
         self._lock = threading.Lock()
         self._start_ns = time.time_ns()
+        self._last_hist_flush_ns = self._start_ns
         self._counters: dict[tuple[str, tuple[tuple[str, Any], ...]], float] = {}
         self._gauges: dict[tuple[str, tuple[tuple[str, Any], ...]], float] = {}
         self._histograms: dict[tuple[str, tuple[tuple[str, Any], ...]], list[float]] = {}
@@ -95,6 +97,11 @@ class OtlpTelemetry:
             return ()
         return tuple(sorted((str(k), v) for k, v in attrs.items() if v is not None))
 
+    @staticmethod
+    def _ensure_series_capacity(store: dict[Any, Any], key: Any) -> None:
+        if key not in store and len(store) >= _MAX_METRIC_SERIES:
+            store.pop(next(iter(store)))
+
     def record_counter(
         self,
         name: str,
@@ -104,6 +111,7 @@ class OtlpTelemetry:
         """Accumulate a monotonic counter increment."""
         key = (name, self._attr_key(attributes))
         with self._lock:
+            self._ensure_series_capacity(self._counters, key)
             self._counters[key] = self._counters.get(key, 0.0) + float(value)
 
     def record_gauge(
@@ -115,6 +123,7 @@ class OtlpTelemetry:
         """Record the latest point-in-time gauge observation."""
         key = (name, self._attr_key(attributes))
         with self._lock:
+            self._ensure_series_capacity(self._gauges, key)
             self._gauges[key] = float(value)
 
     def record_histogram(
@@ -126,6 +135,7 @@ class OtlpTelemetry:
         """Record a latency/duration observation into a bounded sample buffer."""
         key = (name, self._attr_key(attributes))
         with self._lock:
+            self._ensure_series_capacity(self._histograms, key)
             bucket = self._histograms.setdefault(key, [])
             if len(bucket) >= _MAX_HISTOGRAM_SAMPLES:
                 bucket.pop(0)
@@ -211,7 +221,10 @@ class OtlpTelemetry:
             counters_copy = list(self._counters.items())
             gauges_copy = list(self._gauges.items())
             hist_copy = [(k, list(v)) for k, v in self._histograms.items()]
-            self._histograms.clear()
+            hist_start_ns = self._last_hist_flush_ns
+            if hist_copy:
+                self._histograms.clear()
+                self._last_hist_flush_ns = now_ns
 
         if counters_copy:
             by_name: dict[str, list[dict[str, Any]]] = {}
@@ -257,7 +270,7 @@ class OtlpTelemetry:
                 by_hname.setdefault(name, []).append(
                     {
                         "attributes": _otlp_attrs(dict(ak)),
-                        "startTimeUnixNano": str(self._start_ns),
+                        "startTimeUnixNano": str(hist_start_ns),
                         "timeUnixNano": str(now_ns),
                         "count": str(len(vals)),
                         "sum": float(sum(vals)),
@@ -271,7 +284,7 @@ class OtlpTelemetry:
                 metrics.append(
                     {
                         "name": name,
-                        "histogram": {"dataPoints": dps, "aggregationTemporality": 2},
+                        "histogram": {"dataPoints": dps, "aggregationTemporality": 1},
                     }
                 )
 

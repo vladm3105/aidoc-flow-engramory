@@ -173,9 +173,16 @@ class _RelayFakeCache:
             return 1
         return 0
 
-    async def subscribe_channel(self, *, channel: str) -> AsyncIterator[bytes]:
+    async def subscribe_channel(
+        self,
+        *,
+        channel: str,
+        ready_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[bytes]:
         q: asyncio.Queue[bytes] = asyncio.Queue()
         self._subs[channel] = q
+        if ready_event is not None:
+            ready_event.set()
         try:
             while True:
                 item = await q.get()
@@ -477,3 +484,97 @@ async def test_local_fallback_rate_limiter_and_valkey_failopen_circuit() -> None
         assert await dead.publish(channel="eng:sse:dead", payload=b"hi") == 0
     finally:
         await dead.aclose()
+
+
+@pytest.mark.asyncio
+async def test_half_open_cancellation_and_otlp_delta_temporality_and_cardinality() -> None:
+    from engramory.mcp.server import _normalized_mcp_method
+
+    assert _normalized_mcp_method("tools/call") == "tools/call"
+    assert _normalized_mcp_method("custom/attacker-method-123") == "other"
+
+    # Half-open cancellation in Neo4jGraphAdapter must release probe slot instead of wedging forever
+    driver = MagicMock()
+    hang_ev = asyncio.Event()
+
+    async def _hang(*args: Any, **kwargs: Any) -> None:
+        _ = args, kwargs
+        await hang_ev.wait()
+
+    ok_res = MagicMock()
+    ok_res.data = AsyncMock(return_value=[])
+    call_idx = 0
+
+    async def _run_cancel_then_ok(*args: Any, **kwargs: Any) -> Any:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            raise OSError("initial failure")
+        if call_idx == 2:
+            await hang_ev.wait()
+        return ok_res
+
+    sess = MagicMock()
+    sess.run = AsyncMock(side_effect=_run_cancel_then_ok)
+    driver.session = MagicMock(
+        return_value=MagicMock(
+            __aenter__=AsyncMock(return_value=sess),
+            __aexit__=AsyncMock(return_value=False),
+        )
+    )
+    graph = Neo4jGraphAdapter(
+        driver=driver,
+        cb_failure_threshold=1,
+        cb_recovery_timeout_sec=0.05,
+    )
+    with pytest.raises(OSError):
+        await graph.neighbors(id="SPEC-01", tenant_id="t1")
+    assert graph._breaker.state == "open"
+    await asyncio.sleep(0.06)
+
+    probe_task = asyncio.create_task(graph.neighbors(id="SPEC-01", tenant_id="t1"))
+    await asyncio.sleep(0.01)
+    probe_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe_task
+    assert graph._breaker.state == "open"
+
+    await asyncio.sleep(0.06)
+    res = await graph.neighbors(id="SPEC-01", tenant_id="t1")
+    assert res == []
+    assert graph._breaker.state == "closed"
+
+    # OtlpTelemetry exports DELTA histograms (temporality=1) and caps series keys at 256
+    captured: list[dict[str, Any]] = []
+
+    def _cap_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/metrics":
+            captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"partialSuccess": {}})
+
+    tel = OtlpTelemetry(
+        service_name="engramory-test",
+        endpoint="http://otel-collector.local:4318",
+        enabled=True,
+        transport=httpx.MockTransport(_cap_handler),
+    )
+    try:
+        tel.record_histogram("engramory.mcp.request_duration_ms", 10.0, {"method": "tools/call"})
+        assert await tel.flush() is True
+        await asyncio.sleep(0.005)
+        tel.record_histogram("engramory.mcp.request_duration_ms", 20.0, {"method": "tools/call"})
+        assert await tel.flush() is True
+
+        h1 = captured[0]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["histogram"]
+        h2 = captured[1]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["histogram"]
+        assert h1["aggregationTemporality"] == 1
+        assert h2["aggregationTemporality"] == 1
+        assert int(h2["dataPoints"][0]["startTimeUnixNano"]) >= int(
+            h1["dataPoints"][0]["timeUnixNano"]
+        )
+
+        for i in range(300):
+            tel.record_histogram("engramory.test.series", float(i), {"k": str(i)})
+        assert len(tel.snapshot()["histograms"]) == 256
+    finally:
+        await tel.aclose()

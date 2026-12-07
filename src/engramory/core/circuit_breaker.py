@@ -88,6 +88,15 @@ class CircuitBreaker:
                 self._opened_at = now
             self._half_open_in_flight = False
 
+    def record_cancelled(self) -> None:
+        """Release a half-open probe slot on cancellation without penalizing closed state."""
+        now = time.monotonic()
+        with self._lock:
+            self._half_open_in_flight = False
+            if self._state == "half_open":
+                self._state = "open"
+                self._opened_at = now
+
     def reset(self) -> None:
         """Reset circuit breaker state back to closed."""
         with self._lock:

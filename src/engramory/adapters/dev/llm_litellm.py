@@ -154,6 +154,9 @@ class LiteLLMAdapter:
                             f"LiteLLM response exceeds MAX_RESPONSE_BYTES ({MAX_RESPONSE_BYTES})"
                         )
                 parsed = json.loads(buf.decode("utf-8"))
+        except asyncio.CancelledError:
+            self._breaker.record_cancelled()
+            raise
         except Exception:
             self._breaker.record_failure()
             raise

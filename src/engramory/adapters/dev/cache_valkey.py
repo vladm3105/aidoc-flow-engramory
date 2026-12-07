@@ -294,7 +294,12 @@ class ValkeyCacheAdapter:
             await self._reset_loop_client()
             return 0
 
-    async def subscribe_channel(self, *, channel: str) -> AsyncIterator[bytes]:
+    async def subscribe_channel(
+        self,
+        *,
+        channel: str,
+        ready_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[bytes]:
         sub_client: aioredis.Redis | None = None
         pubsub: Any | None = None
         try:
@@ -307,6 +312,8 @@ class ValkeyCacheAdapter:
             )
             pubsub = sub_client.pubsub(ignore_subscribe_messages=True)
             await pubsub.subscribe(channel)
+            if ready_event is not None:
+                ready_event.set()
             async for msg in pubsub.listen():
                 if not isinstance(msg, dict) or msg.get("type") != "message":
                     continue
@@ -318,6 +325,8 @@ class ValkeyCacheAdapter:
         except (RedisError, OSError, TimeoutError) as exc:
             logger.warning("Valkey subscribe_channel failed (%s): %s", self._safe_url, exc)
         finally:
+            if ready_event is not None and not ready_event.is_set():
+                ready_event.set()
             cleanups = []
             if pubsub is not None:
                 cleanups.extend([lambda: pubsub.unsubscribe(channel), pubsub.aclose])

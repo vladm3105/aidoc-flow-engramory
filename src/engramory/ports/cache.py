@@ -13,7 +13,10 @@ entries must never cause data loss or stale reads (strict fail-open contract).
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:  # pragma: no cover
+    import asyncio
 
 
 class CachePort(Protocol):
@@ -98,7 +101,12 @@ class CachePort(Protocol):
         """Publish bytes payload to a pub/sub channel (fail-open returning 0)."""
         ...
 
-    def subscribe_channel(self, *, channel: str) -> AsyncIterator[bytes]:
+    def subscribe_channel(
+        self,
+        *,
+        channel: str,
+        ready_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[bytes]:
         """Yield payload bytes published to ``channel``."""
         ...
 

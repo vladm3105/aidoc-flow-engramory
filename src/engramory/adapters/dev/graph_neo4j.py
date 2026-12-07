@@ -6,6 +6,7 @@ PostgreSQL remains the canonical source of truth for entities and relations.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -162,6 +163,9 @@ class Neo4jGraphAdapter:
             raise CircuitOpenError("Neo4jGraphAdapter circuit breaker is open")
         try:
             result = await fn()
+        except asyncio.CancelledError:
+            self._breaker.record_cancelled()
+            raise
         except Exception:
             self._breaker.record_failure()
             raise
