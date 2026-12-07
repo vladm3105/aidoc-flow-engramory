@@ -1,0 +1,236 @@
+# CHG-017_24x7-production-hardening.yaml — PLAN-027 Phase 4 24x7 Production Hardening (TASK-4 / pc-task-1454)
+
+document_control:
+  project_name: platform-engramory
+  document_id: CHG-017
+  version: '1.0'
+  status: Completed
+  author: Antigravity + Operator
+  created_date: '2026-12-06'
+  last_updated: '2026-12-06'
+  framework_version: 0.96.25
+  revision_history:
+  - version: '1.0'
+    date: '2026-12-06'
+    author: Antigravity + Operator
+    description: PLAN-027 Phase 4 (TASK-4 / pc-task-1454) SDD2C change record implementing event-driven SSE gateway with Valkey cross-replica Pub/Sub relay, migration 0015 FK-safe retention, zero-Lua MULTI/EXEC ZSET rate limiting, LiteLLM/Neo4j circuit breakers, dependency-free OTLP telemetry, and Valkey /health readiness probe.
+id: CHG-017
+doc_id: CHG-017
+chg_id: CHG-017
+status: Completed
+title: "24x7 Production Hardening: SSE Event Gateway, Retention, Rate Limits & OTLP (PLAN-027 TASK-4 / pc-task-1454)"
+classification:
+  type: Type-F
+  weight: C2
+  flow: SDD2C
+metadata:
+  document_type: chg-document
+  layer: 9
+  purpose: governance
+  last_updated: '2026-12-06'
+  change_level:
+    value: C2
+  change_source:
+    value: sdd
+change_control:
+  chg_id: CHG-017
+  status: Completed
+  flow: sdd_to_code
+  flow_code: SDD2C
+  change_level: C2
+  change_source: sdd
+  entry_gate: GATE-SPEC
+  semver_impact: minor
+  version_action: bump
+  author: Antigravity + Operator
+  date_proposed: '2026-12-06T22:00:00'
+  date_approved: '2026-12-06T22:00:00'
+  date_implemented: '2026-12-06'
+  supersedes:
+  - docs/archive/CHG-017/SPEC-01_access_surface_v1.8.yaml
+  - docs/archive/CHG-017/SPEC-02_memory_store_v1.3.yaml
+  - docs/archive/CHG-017/SPEC-06_ports_portability_v1.5.yaml
+decision:
+  decision_id: DEC-CHG-017
+  title: "Eliminate SSE Polling, Secure Cross-Replica Session Relay, Add FK-Safe Retention, Zero-Lua Sliding-Window Rate Limits, Adapter Circuit Breakers & Dependency-Free OTLP Telemetry"
+  status: Ratified
+  context: "sse_endpoint recreated two asyncio tasks every 0.1s per open client without max-session bounds or multi-replica Pub/Sub metadata auth; memories.supersedes used ON DELETE NO ACTION without retention indexes; LiteLLM/Neo4j outages could stall threads/pools without fast-fail circuit breakers; MCP/worker lacked dependency-free OTLP export and /health Valkey readiness probes."
+  choice: "Execute PLAN-027 TASK-4 (pc-task-1454) under SDD2C (C2): refactor sse_endpoint to single-task event-driven await + 15s keepalive + ENGRAMORY_MAX_SSE_SESSIONS=256 cap + idle eviction + Valkey eng:sse:meta:{session_id} principal checks and eng:sse:{session_id} Pub/Sub relay; author migration 0015 (idx_memories_tenant_superseded_valid_to, idx_memory_retrievals_tenant_retrieved_at, fk_memories_supersedes ON DELETE SET NULL) paired with Repository.prune_retention_batch() (multi-variant & learning_health aware); add zero-Lua MULTI/EXEC ZSET rate limiting (429 / -32029 + Retry-After), stdlib CircuitBreaker on LiteLLMAdapter & Neo4jGraphAdapter, dependency-free httpx OtlpTelemetry, and /health Valkey/NATS/pool reporting."
+  consequences: "24x7 deployments eliminate idle SSE task thrash, prevent multi-tenant API abuse without violating -@dangerous Valkey ACLs, bound database table growth safely, fail over cleanly on upstream stalls, and export OTLP/HTTP metrics and traces without extra vendor packages."
+  alternatives_considered:
+  - option: Valkey Lua script rate limiter and OpenTelemetry exporter SDK pip dependencies
+    rationale_rejected: Stage Valkey ACL denies -@dangerous scripting commands; adding OTel exporter packages violates minimal stack-policy rules when stdlib + existing httpx handles OTLP/HTTP JSON cleanly.
+change_description:
+  what: "Implement PLAN-027 Phase 4 across db/migrations/0015*, docs/, src/engramory/, and tests/."
+  why: "Harden Engramory MCP gateway, workers, and adapters for 24x7 multi-replica production workloads (pc-task-1454)."
+  trigger: "Approved PLAN-027 Phase 4 execution (pc-task-1454)."
+impact_assessment:
+  affected_layers:
+  - layer: SPEC
+    artifacts:
+    - SPEC-01
+    - SPEC-02
+    - SPEC-06
+    impact: Added event-driven SSE + Pub/Sub relay, zero-Lua sliding-window rate limits, Migration 0015 + prune_retention_batch, pool_stats, CircuitBreaker, and OtlpTelemetry.
+  - layer: IPLAN
+    artifacts:
+    - IPLAN-00
+    - IPLAN-17
+    impact: Registered IPLAN-17 in IPLAN-00_index.yaml and defined SLICE-17 execution/rollback DAG.
+  cascade_direction: downstream
+  risk_level: Medium
+justification: "Implements PLAN-027 Phase 4 (pc-task-1454, yellow-tier) following resolved TASK-1, TASK-2, and TASK-3."
+scope:
+  in_scope:
+  - "PLAN-027 TASK-4 (pc-task-1454): event-driven SSE gateway + Valkey session relay, Migration 0015 + bounded retention worker, zero-Lua Valkey rate limiter, LiteLLM/Neo4j circuit breakers, dependency-free OTLP telemetry + /health Valkey probe, docs sync, and unit + 24x7 load/soak tests"
+  out_of_scope:
+  - "Phase 5 Stage EaC Valkey ACL provisioning & cutover in platform-stage-ops (pc-task-1455)"
+  files_to_touch: &id001
+  - docs/archive/CHG-017/SPEC-01_access_surface_v1.8.yaml
+  - docs/archive/CHG-017/SPEC-02_memory_store_v1.3.yaml
+  - docs/archive/CHG-017/SPEC-06_ports_portability_v1.5.yaml
+  - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
+  - docs/sdd/06_SPEC/SPEC-02_memory_store.yaml
+  - docs/sdd/06_SPEC/SPEC-06_ports_portability.yaml
+  - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
+  - docs/sdd/08_IPLAN/IPLAN-17_24x7-production-hardening.swf.yaml
+  - docs/sdd/09_CHG/CHG-017_24x7-production-hardening.yaml
+  - docs/sdd/graph/SLICE-17_24x7-production-hardening.graph.yaml
+  - db/migrations/0015_retention_and_audit_hygiene.sql
+  - db/migrations/down/0015_retention_and_audit_hygiene.sql
+  - src/engramory/ports/cache.py
+  - src/engramory/core/circuit_breaker.py
+  - src/engramory/core/memory_cache.py
+  - src/engramory/core/otel.py
+  - src/engramory/core/repository.py
+  - src/engramory/adapters/dev/cache_valkey.py
+  - src/engramory/adapters/dev/graph_neo4j.py
+  - src/engramory/adapters/dev/llm_litellm.py
+  - src/engramory/access/surface.py
+  - src/engramory/workers/distillation.py
+  - src/engramory/workers/runner.py
+  - src/engramory/mcp/server.py
+  - docs/ARCHITECTURE.md
+  - docs/OBSERVABILITY.md
+  - tests/test_migrations.py
+  - tests/unit/test_plan027_phase4_unit.py
+  - tests/perf/test_24x7_load.py
+implementation:
+  steps:
+  - step: Archived SPEC-01 (v1.8), SPEC-02 (v1.3), and SPEC-06 (v1.5) to docs/archive/CHG-017/ and bumped to v1.9, v1.4, and v1.6
+    phase: documentation_sync
+    artifact: SPEC-01, SPEC-02, SPEC-06
+    archive_path: docs/archive/CHG-017/
+    current_version: '1.8'
+    new_version: '1.9'
+    status: Completed
+  - step: Create IPLAN-17 and SLICE-17 and register IPLAN-17 in IPLAN-00_index.yaml
+    phase: iplan_creation
+    artifact: IPLAN-17
+    status: Completed
+  - step: Synchronize docs/ARCHITECTURE.md, docs/OBSERVABILITY.md, and 24x7 verification suites on completion
+    phase: documentation_sync
+    artifact: IPLAN-00_index and docs/
+    status: Completed
+  artifacts_modified:
+  - id: IPLAN-17
+    file: docs/sdd/08_IPLAN/IPLAN-17_24x7-production-hardening.swf.yaml
+    change_type: created
+  rollback_steps:
+  - step: Reset feature/pc-task-1454-plan027-phase4 to 90932c8
+    phase: rollback
+    artifact: codebase
+verification:
+  pre_implementation_validation:
+  - description: Verify CHG-017, IPLAN-17, and SLICE-17 3-way parity
+    command: uv --project ${AIOPS_HARNESS_ROOT:-../aiops-harness} run aiops-harness iplan verify --chg-path docs/sdd/09_CHG/CHG-017_24x7-production-hardening.yaml --swf-path docs/sdd/08_IPLAN/IPLAN-17_24x7-production-hardening.swf.yaml --slice-path docs/sdd/graph/SLICE-17_24x7-production-hardening.graph.yaml
+  post_implementation_validation:
+  - description: Full quality, unit+real-DB+Valkey+24x7 soak integration (>=85% coverage), SDD graph invariants, docs lint/drift, and task ci gates
+    command: task doctor && task check && task sdd:check && task ci
+  exit_criteria:
+    all_tests_pass: true
+    no_regressions: true
+    zero_security_downgrade: true
+gate_approval:
+  gate: GATE-SPEC
+  approved: false
+  approver: Pending Paperclip Gate approval (pc-task-1454)
+  role: Judge (yellow)
+  approval_date: '2026-12-06'
+  evidence: Verified locally against live PG18 + Valkey 8 prior to PR creation.
+  approved_scope_files: *id001
+rollback_plan:
+  strategy: branch-reset
+  steps:
+  - git reset --hard 90932c8 && uv sync --locked
+  estimated_effort: 2m
+emergency_change:
+  emergency_id: null
+  incident_severity: null
+  fix_deployed: null
+  post_mortem_due: null
+  post_mortem_completed: false
+  post_hoc_gate: null
+glossary:
+  terms:
+  - term: Zero-Lua MULTI/EXEC Sliding Window
+    definition: Atomic sorted-set quota enforcement via ZREMRANGEBYSCORE/ZCARD/ZRANGE/ZADD/PEXPIRE inside a Redis/Valkey pipeline transaction without Lua @scripting, preserving Stage -@dangerous ACL compliance.
+  - term: Cross-Replica SSE Principal Metadata
+    definition: Ephemeral JSON ownership record stored under eng:sse:meta:{session_id} in Valkey so any MCP replica handling POST /messages enforces agent_id/tenant_id match before relaying payloads over Pub/Sub.
+creation_checklist:
+  checks:
+  - id: 1
+    check: Read every file you reference
+    status: Pass
+  - id: 2
+    check: Verify the architectural claim
+    status: Pass
+  - id: 3
+    check: Check existing struct/type signatures
+    status: Pass
+  - id: 4
+    check: Check existing INSERT/SELECT queries
+    status: Pass
+  - id: 5
+    check: Cross-reference upstream requirements
+    status: Pass
+  - id: 6
+    check: Check for existing handlers/webhooks
+    status: Pass
+  - id: 7
+    check: Couple dependent issues
+    status: Pass
+  - id: 8
+    check: Add automated test specifications
+    status: Pass
+  - id: 9
+    check: Document rollback strategy
+    status: Pass
+  - id: 10
+    check: Verify archive paths
+    status: Pass
+  - id: 11
+    check: Verify supersedes list
+    status: Pass
+  - id: 12
+    check: Verify version bumps
+    status: Pass
+  - id: 13
+    check: SDD-first implementation order
+    status: Pass
+  - id: 14
+    check: 'CHG scope: governance, not implementation plan'
+    status: Pass
+  - id: 15
+    check: Mandatory formal decision block
+    status: Pass
+validation:
+  document_structure:
+  - id_match: Verified CHG-017 matches filename
+  decision_block:
+  - decision_present: Verified DEC-CHG-017 present
+  scope:
+  - governance_only: Verified only sdd_lifecycle, iplan_creation, and documentation_sync steps present
+diff:
+  diff_stat: "PLAN-027 TASK-4 (CHG-017 / pc-task-1454)"
+  breaking_changes: false

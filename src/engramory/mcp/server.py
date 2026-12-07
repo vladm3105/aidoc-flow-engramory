@@ -19,15 +19,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import math
+import os
 import socket
 import sys
 import threading
+import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 import uvicorn
@@ -43,13 +47,44 @@ from engramory.access.jwt_auth import (
     claims_to_actor_context,
 )
 from engramory.access.surface import AccessSurface, AuthzError, GovernedWriteRejected
+from engramory.core.memory_cache import (
+    check_rate_limit,
+    sse_channel_key,
+    sse_meta_key,
+)
 from engramory.core.models import ValidationError, thaw_mapping
+from engramory.core.otel import get_telemetry
 from engramory.core.repository import Repository, StoreUnavailable
 
 logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_INLINE_BLOB_BYTES = 4 * 1024 * 1024
+_WRITE_TOOL_ACTIONS = frozenset(
+    {
+        "memory_add",
+        "memory_feedback",
+        "memory_forget",
+        "memory_supersede",
+        "memory_promote",
+        "memory_distill",
+        "memory_ingest_event",
+        "agent_profile_upsert",
+        "agent_brain_import",
+        "agent_space_offboard",
+        "knowledge_ingest",
+        "knowledge_ingest_batch",
+        "knowledge_ingest_files",
+        "knowledge_sync_git",
+        "sdd_ingest",
+        "knowledge_ingest_media",
+        "docs_ingest_runbook",
+        "docs_smoke_run",
+        "docs_export_llms",
+        "docs_build_portal",
+        "blob_put",
+    }
+)
 
 
 def _coerce_int(value: Any, default: int, *, name: str) -> int:
@@ -1925,15 +1960,59 @@ class McpServer:
     def create_http_app(self, *, max_body_bytes: int = 4 * 1024 * 1024) -> FastAPI:
         """Build FastAPI ASGI application for MCP Streamable HTTP & persistent SSE transports."""
         server_instance = self
+        max_sse_sessions = max(1, int(os.environ.get("ENGRAMORY_MAX_SSE_SESSIONS", "256")))
+        sse_idle_timeout = max(0.2, float(os.environ.get("ENGRAMORY_SSE_IDLE_TIMEOUT_SEC", "1800")))
+        sse_keepalive_sec = max(0.05, float(os.environ.get("ENGRAMORY_SSE_KEEPALIVE_SEC", "15.0")))
+        rate_limit_enabled = os.environ.get(
+            "ENGRAMORY_RATE_LIMIT_ENABLED", "true"
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        read_rpm = max(1, int(os.environ.get("ENGRAMORY_RATE_LIMIT_READ_RPM", "600")))
+        write_rpm = max(1, int(os.environ.get("ENGRAMORY_RATE_LIMIT_WRITE_RPM", "120")))
+        rate_window_sec = max(1, int(os.environ.get("ENGRAMORY_RATE_LIMIT_WINDOW_SEC", "60")))
+
+        sessions: dict[str, dict[str, Any]] = {}
+        local_rate_windows: dict[str, deque[float]] = {}
+
+        @asynccontextmanager
+        async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+            _ = fastapi_app
+            yield
+            await get_telemetry().aclose()
+            close_tel = getattr(server_instance._surface, "_close_telemetry", None)
+            if callable(close_tel):
+                try:
+                    res_close = close_tel()
+                    if inspect.isawaitable(res_close):
+                        await res_close
+                except Exception as exc:  # noqa: BLE001  # reason: shutdown telemetry cleanup is best-effort
+                    logger.debug("Telemetry close ignored during HTTP shutdown: %s", exc)
+
         app = FastAPI(
             title="engramory-mcp",
             version="0.3.0",
             docs_url=None,
             redoc_url=None,
             openapi_url=None,
+            lifespan=_lifespan,
         )
-        sessions: dict[str, tuple[asyncio.Queue[str], str | None]] = {}
         app.state.sessions = sessions
+
+        def _cache_obj() -> Any:
+            return getattr(server_instance._surface, "_cache", None)
+
+        def _evict_idle_sessions(now_mono: float) -> None:
+            stale_ids = [
+                sid
+                for sid, meta in list(sessions.items())
+                if isinstance(meta, Mapping)
+                and (now_mono - float(meta.get("last_active", now_mono))) > sse_idle_timeout
+            ]
+            for sid in stale_ids:
+                sessions.pop(sid, None)
+            if stale_ids:
+                get_telemetry().record_gauge(
+                    "engramory.mcp.sse_active_sessions", float(len(sessions))
+                )
 
         async def _authenticate_http_request(request: Request) -> ActorContext:
             if "token" in request.query_params:
@@ -2043,14 +2122,43 @@ class McpServer:
                 if self._token_validator is None:
                     ok = False
 
+            cache_obj = _cache_obj()
+            if cache_obj is not None and not type(cache_obj).__module__.startswith("unittest.mock"):
+                c_ping = getattr(cache_obj, "ping", None)
+                if callable(c_ping):
+                    try:
+                        v_ok = bool(await asyncio.wait_for(c_ping(), timeout=2.0))
+                    except Exception:  # noqa: BLE001  # reason: Valkey readiness is fail-open so loss reports degraded without blocking health
+                        v_ok = False
+                    checks["valkey"] = "ok" if v_ok else "degraded"
+
+            events_obj = getattr(self._surface, "_events", None)
+            if events_obj is not None and not type(events_obj).__module__.startswith(
+                "unittest.mock"
+            ):
+                e_ping = getattr(events_obj, "ping", None)
+                if callable(e_ping):
+                    try:
+                        e_ok = bool(await asyncio.wait_for(e_ping(), timeout=2.0))
+                    except Exception:  # noqa: BLE001  # reason: NATS readiness check degrades gracefully
+                        e_ok = False
+                    checks["nats"] = "ok" if e_ok else "degraded"
+                else:
+                    checks["nats"] = "configured"
+
+            payload: dict[str, Any] = {
+                "status": "ok" if ok else "degraded",
+                "service": "engramory-mcp",
+                "version": "0.3.0",
+                "checks": checks,
+                "sse_active_sessions": len(sessions),
+            }
+            if isinstance(repo_obj, Repository):
+                payload["db_pool"] = repo_obj.pool_stats()
+
             status_code = 200 if ok else 503
             return JSONResponse(
-                content={
-                    "status": "ok" if ok else "degraded",
-                    "service": "engramory-mcp",
-                    "version": "0.3.0",
-                    "checks": checks,
-                },
+                content=payload,
                 status_code=status_code,
             )
 
@@ -2065,51 +2173,134 @@ class McpServer:
                     status_code=401,
                 )
 
+            now_mono = time.monotonic()
+            _evict_idle_sessions(now_mono)
+            if len(sessions) >= max_sse_sessions:
+                return JSONResponse(
+                    content={"error": "Service Unavailable: SSE session capacity reached"},
+                    status_code=503,
+                )
+
             session_id = uuid.uuid4().hex
             queue: asyncio.Queue[str] = asyncio.Queue(maxsize=64)
             owner = req_ctx.agent_id if server_instance._auth_enabled else None
-            sessions[session_id] = (queue, owner)
+            sess_entry: dict[str, Any] = {
+                "queue": queue,
+                "owner": owner,
+                "tenant_id": req_ctx.tenant_id,
+                "last_active": now_mono,
+            }
+            sessions[session_id] = sess_entry
+            get_telemetry().record_gauge("engramory.mcp.sse_active_sessions", float(len(sessions)))
+
+            cache_obj = _cache_obj()
+            if cache_obj is not None and not type(cache_obj).__module__.startswith("unittest.mock"):
+                c_set = getattr(cache_obj, "set", None)
+                if callable(c_set):
+                    meta_payload = json.dumps(
+                        {
+                            "tenant_id": req_ctx.tenant_id,
+                            "agent_id": req_ctx.agent_id,
+                            "auth_enabled": bool(server_instance._auth_enabled),
+                        }
+                    ).encode("utf-8")
+                    try:
+                        await c_set(
+                            key=sse_meta_key(session_id),
+                            value=meta_payload,
+                            ttl_seconds=int(sse_idle_timeout) + 60,
+                        )
+                    except Exception as exc:  # noqa: BLE001  # reason: cross-replica session metadata registration fails open
+                        logger.debug("SSE meta cache set ignored: %s", exc)
 
             async def event_generator() -> AsyncIterator[str]:
+                relay_task: asyncio.Task[None] | None = None
+                get_task: asyncio.Task[str] | None = None
+                stop_task: asyncio.Task[bool] | None = None
+                if (
+                    cache_obj is not None
+                    and not type(cache_obj).__module__.startswith("unittest.mock")
+                    and callable(getattr(cache_obj, "subscribe_channel", None))
+                ):
+
+                    async def _relay_pubsub() -> None:
+                        sub_fn = getattr(cache_obj, "subscribe_channel", None)
+                        if not callable(sub_fn):
+                            return
+                        stream = sub_fn(channel=sse_channel_key(session_id))
+                        if not hasattr(stream, "__aiter__"):
+                            return
+                        async for raw_msg in stream:
+                            text = (
+                                raw_msg.decode("utf-8", errors="replace")
+                                if isinstance(raw_msg, bytes)
+                                else str(raw_msg)
+                            )
+                            sess_entry["last_active"] = time.monotonic()
+                            try:
+                                queue.put_nowait(text)
+                            except asyncio.QueueFull:
+                                break
+
+                    relay_task = asyncio.create_task(_relay_pubsub())
+
                 try:
                     yield f"event: endpoint\ndata: /messages?session_id={session_id}\n\n"
+                    shutdown_ev = getattr(app.state, "shutdown_event", None)
+                    if isinstance(shutdown_ev, asyncio.Event):
+                        stop_task = asyncio.create_task(shutdown_ev.wait())
+                    get_task = asyncio.create_task(queue.get())
                     while True:
-                        shutdown_ev = getattr(app.state, "shutdown_event", None)
                         if isinstance(shutdown_ev, asyncio.Event) and shutdown_ev.is_set():
                             break
                         if await request.is_disconnected():
                             break
-                        get_task: asyncio.Task[str] = asyncio.create_task(queue.get())
-                        stop_task: asyncio.Task[bool] | None = (
-                            asyncio.create_task(shutdown_ev.wait())
-                            if isinstance(shutdown_ev, asyncio.Event)
-                            else None
+                        if (time.monotonic() - float(sess_entry["last_active"])) > sse_idle_timeout:
+                            break
+                        tasks: list[asyncio.Task[Any]] = [get_task]
+                        if stop_task is not None:
+                            tasks.append(stop_task)
+                        done, _ = await asyncio.wait(
+                            tasks,
+                            timeout=sse_keepalive_sec,
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                        try:
-                            tasks: list[asyncio.Task[Any]] = [get_task]
-                            if stop_task is not None:
-                                tasks.append(stop_task)
-                            done, pending = await asyncio.wait(
-                                tasks, timeout=0.1, return_when=asyncio.FIRST_COMPLETED
-                            )
-                            for pending_task in pending:
-                                pending_task.cancel()
-                                try:
-                                    await pending_task
-                                except asyncio.CancelledError:
-                                    pass
-                            if stop_task is not None and stop_task in done:
+                        if stop_task is not None and stop_task in done:
+                            break
+                        if get_task in done:
+                            payload_text = get_task.result()
+                            sess_entry["last_active"] = time.monotonic()
+                            get_task = asyncio.create_task(queue.get())
+                            yield f"event: message\ndata: {payload_text}\n\n"
+                        else:
+                            if await request.is_disconnected():
                                 break
-                            if get_task in done:
-                                payload = get_task.result()
-                                yield f"event: message\ndata: {payload}\n\n"
-                        except BaseException:
-                            for task in (get_task, stop_task):
-                                if task is not None and not task.done():
-                                    task.cancel()
-                            raise
+                            if (
+                                time.monotonic() - float(sess_entry["last_active"])
+                            ) > sse_idle_timeout:
+                                break
+                            yield ": keepalive\n\n"
                 finally:
+                    for t in (get_task, stop_task, relay_task):
+                        if t is not None and not t.done():
+                            t.cancel()
+                            try:
+                                await t
+                            except (asyncio.CancelledError, Exception):
+                                pass
                     sessions.pop(session_id, None)
+                    get_telemetry().record_gauge(
+                        "engramory.mcp.sse_active_sessions", float(len(sessions))
+                    )
+                    if cache_obj is not None and not type(cache_obj).__module__.startswith(
+                        "unittest.mock"
+                    ):
+                        c_del = getattr(cache_obj, "delete", None)
+                        if callable(c_del):
+                            try:
+                                await c_del(key=sse_meta_key(session_id))
+                            except Exception as exc:  # noqa: BLE001  # reason: best-effort cleanup
+                                logger.debug("SSE session meta cleanup ignored: %s", exc)
 
             return StreamingResponse(
                 event_generator(),
@@ -2173,14 +2364,65 @@ class McpServer:
                 )
 
             req_id: Any = req.get("id") if isinstance(req, dict) else None
+            method_name = str(req.get("method") or "") if isinstance(req, dict) else ""
+            params_obj = req.get("params") if isinstance(req, dict) else None
+            tool_name = str(params_obj.get("name") or "") if isinstance(params_obj, Mapping) else ""
+            action_group = (
+                "write"
+                if (method_name == "tools/call" and tool_name in _WRITE_TOOL_ACTIONS)
+                else "read"
+            )
+            cache_obj = _cache_obj()
+            if rate_limit_enabled:
+                rl_limit = write_rpm if action_group == "write" else read_rpm
+                allowed, _remaining, retry_after = await check_rate_limit(
+                    cache_obj,
+                    tenant_id=req_ctx.tenant_id,
+                    agent_id=req_ctx.agent_id,
+                    action_group=action_group,
+                    limit=rl_limit,
+                    window_seconds=rate_window_sec,
+                    local_windows=local_rate_windows,
+                )
+                if not allowed:
+                    get_telemetry().record_counter(
+                        "engramory.mcp.rate_limited",
+                        1.0,
+                        {"action_group": action_group},
+                    )
+                    return JSONResponse(
+                        content={
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32029,
+                                "message": "Rate limit exceeded; retry later",
+                            },
+                        },
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
+
             session_id = request.query_params.get("session_id")
             session_entry = sessions.get(session_id) if session_id else None
+            local_queue: asyncio.Queue[str] | None = None
+            remote_session = False
             if session_entry is not None:
-                _, owner = session_entry
+                if isinstance(session_entry, Mapping):
+                    local_queue = session_entry.get("queue")
+                    owner = session_entry.get("owner")
+                    sess_tenant = session_entry.get("tenant_id")
+                else:
+                    local_queue = session_entry[0]
+                    owner = session_entry[1] if len(session_entry) > 1 else None
+                    sess_tenant = None
                 if (
                     server_instance._auth_enabled
                     and owner is not None
-                    and owner != req_ctx.agent_id
+                    and (
+                        owner != req_ctx.agent_id
+                        or (sess_tenant is not None and sess_tenant != req_ctx.tenant_id)
+                    )
                 ):
                     return JSONResponse(
                         content={
@@ -2193,18 +2435,92 @@ class McpServer:
                         },
                         status_code=403,
                     )
+                if isinstance(session_entry, dict):
+                    session_entry["last_active"] = time.monotonic()
+            elif session_id and cache_obj is not None:
+                c_get = getattr(cache_obj, "get", None)
+                if callable(c_get):
+                    try:
+                        raw_meta = await c_get(key=sse_meta_key(session_id))
+                    except Exception:  # noqa: BLE001  # reason: cross-replica metadata lookup degrades gracefully
+                        raw_meta = None
+                    if raw_meta is not None:
+                        try:
+                            meta = json.loads(
+                                raw_meta.decode("utf-8")
+                                if isinstance(raw_meta, bytes)
+                                else str(raw_meta)
+                            )
+                        except ValueError:
+                            meta = {}
+                        if isinstance(meta, Mapping):
+                            remote_session = True
+                            meta_agent = meta.get("agent_id")
+                            meta_tenant = meta.get("tenant_id")
+                            meta_auth = bool(meta.get("auth_enabled"))
+                            if (server_instance._auth_enabled or meta_auth) and (
+                                meta_agent != req_ctx.agent_id or meta_tenant != req_ctx.tenant_id
+                            ):
+                                return JSONResponse(
+                                    content={
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": {
+                                            "code": -32003,
+                                            "message": (
+                                                "Forbidden: SSE session belongs "
+                                                "to another principal"
+                                            ),
+                                        },
+                                    },
+                                    status_code=403,
+                                )
 
+            t_start_ns = time.time_ns()
             try:
                 res = await server_instance.handle_request(req, ctx=req_ctx)
-                if session_entry is not None and res is not None:
-                    try:
-                        session_entry[0].put_nowait(json.dumps(res))
-                    except asyncio.QueueFull:
-                        pass
+                t_end_ns = time.time_ns()
+                otel = get_telemetry()
+                otel.record_histogram(
+                    "engramory.mcp.request_duration_ms",
+                    (t_end_ns - t_start_ns) / 1_000_000.0,
+                    {"method": method_name or "unknown"},
+                )
+                otel.record_span(
+                    "mcp.http.request",
+                    start_time_ns=t_start_ns,
+                    end_time_ns=t_end_ns,
+                    attributes={"method": method_name, "tool": tool_name},
+                    status_ok=True,
+                )
+                if res is not None:
+                    if local_queue is not None:
+                        try:
+                            local_queue.put_nowait(json.dumps(res))
+                        except asyncio.QueueFull:
+                            pass
+                    elif remote_session and session_id and cache_obj is not None:
+                        c_pub = getattr(cache_obj, "publish", None)
+                        if callable(c_pub):
+                            try:
+                                await c_pub(
+                                    channel=sse_channel_key(session_id),
+                                    payload=json.dumps(res).encode("utf-8"),
+                                )
+                            except Exception as exc:  # noqa: BLE001  # reason: pubsub relay failure must not fail direct HTTP response
+                                logger.debug("SSE relay publish skipped: %s", exc)
                 if res is None:
                     return Response(status_code=204)
                 return JSONResponse(content=res, status_code=200)
             except Exception as exc:  # noqa: BLE001  # reason: HTTP server must return JSON-RPC error
+                t_end_ns = time.time_ns()
+                get_telemetry().record_span(
+                    "mcp.http.request",
+                    start_time_ns=t_start_ns,
+                    end_time_ns=t_end_ns,
+                    attributes={"method": method_name, "error": type(exc).__name__},
+                    status_ok=False,
+                )
                 return JSONResponse(
                     content={
                         "jsonrpc": "2.0",

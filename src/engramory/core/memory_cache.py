@@ -19,11 +19,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import struct
 import time
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any
 
 from engramory.core.models import AgentProfile, Episode, KBSection, thaw_mapping, thaw_value
@@ -639,3 +641,76 @@ async def check_distill_cooldown(
     except Exception as exc:  # noqa: BLE001  # reason: degrade to in-process cooldown on cache loss
         logger.debug("Valkey distill cooldown unavailable: %s", exc)
         return None
+
+
+def sse_channel_key(session_id: str) -> str:
+    """Return Valkey Pub/Sub channel key for cross-replica MCP SSE relay."""
+    return f"eng:sse:{session_id}"
+
+
+def sse_meta_key(session_id: str) -> str:
+    """Return Valkey ownership metadata key for an active MCP SSE session."""
+    return f"eng:sse:meta:{session_id}"
+
+
+def rate_limit_key(*, tenant_id: str, agent_id: str, action_group: str) -> str:
+    """Return scoped Valkey sliding-window rate-limit key under ``eng:`` namespace."""
+    return f"eng:rl:{_hash_parts('rl', tenant_id, agent_id, action_group)}"
+
+
+async def check_rate_limit(
+    cache: CachePort | None,
+    *,
+    tenant_id: str,
+    agent_id: str,
+    action_group: str,
+    limit: int,
+    window_seconds: int = 60,
+    local_windows: MutableMapping[str, deque[float]] | None = None,
+) -> tuple[bool, int, int]:
+    """Check sliding-window quota returning ``(allowed, remaining, retry_after_sec)``."""
+    safe_limit = max(1, int(limit))
+    safe_window = max(1, int(window_seconds))
+    rk = rate_limit_key(tenant_id=tenant_id, agent_id=agent_id, action_group=action_group)
+    sw_fn = getattr(cache, "sliding_window_allow", None) if cache is not None else None
+    if callable(sw_fn):
+        now_ms = int(time.time() * 1000)
+        member = f"{now_ms}:{secrets.token_hex(6)}"
+        try:
+            res = await sw_fn(
+                key=rk,
+                now_ms=now_ms,
+                window_ms=safe_window * 1000,
+                limit=safe_limit,
+                member=member,
+            )
+            if isinstance(res, tuple) and len(res) == 3:
+                return bool(res[0]), int(res[1]), int(res[2])
+        except Exception as exc:  # noqa: BLE001  # reason: sliding-window rate limiter fails open on cache outage
+            logger.debug("Cache rate limiter error (failing open): %s", exc)
+            return True, safe_limit, 0
+
+    if local_windows is None:
+        return True, safe_limit, 0
+
+    now = time.monotonic()
+    cutoff = now - float(safe_window)
+    bucket = local_windows.get(rk)
+    if bucket is None:
+        if len(local_windows) >= 4096:
+            expired_keys = [
+                k for k, dq in list(local_windows.items()) if not dq or dq[-1] <= cutoff
+            ]
+            for k in expired_keys:
+                local_windows.pop(k, None)
+            if len(local_windows) >= 4096:
+                local_windows.pop(next(iter(local_windows)), None)
+        bucket = deque()
+        local_windows[rk] = bucket
+    while bucket and bucket[0] <= cutoff:
+        bucket.popleft()
+    if len(bucket) >= safe_limit:
+        retry_after = max(1, math.ceil((bucket[0] + float(safe_window)) - now))
+        return False, 0, retry_after
+    bucket.append(now)
+    return True, max(0, safe_limit - len(bucket)), 0

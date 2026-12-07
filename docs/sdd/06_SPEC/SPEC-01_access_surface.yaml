@@ -15,7 +15,7 @@ title: "Access Surface & Authorization"
 
 document_control:
   status: Approved
-  version: "1.8"
+  version: "1.9"
   date_created: "2026-06-22T00:00:00"
   last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
@@ -251,7 +251,7 @@ behavior:
     - { rule: "Agent offboarding (agent_space_offboard) enforces same-agent/explicit-admin authz, audits denials, and never soft-deletes space-scoped shared memories", source: "@ears: EARS.01.03.e020" }
     - { rule: "Documentation smoke runners execute only strict shlex-allowlisted non-shell commands with scrubbed env and symlink-free workspace confinement", source: "@ears: EARS.01.04.c300" }
     - { rule: "MCP Brain Passport import hard-enforces verify_integrity=True, allow_type_override=False, single-transaction dedup, and schema_version; department_focus and docs_ingest_runbook enforce _enforce_domain_boundary", source: "@ears: EARS.01.03.e020" }
-    - { rule: "MCP gateway supports ping/notifications, thread-offloaded blocking tools, cross-platform stdio, blob_put/blob_get, accurate readOnlyHint, and bounded dependency readiness probes on /health and /ready (503 when canonical store is unreachable)", source: "@ears: EARS.01.03.e020" }
+    - { rule: "MCP gateway supports event-driven SSE (15s keepalive, ENGRAMORY_MAX_SSE_SESSIONS=256 cap + idle eviction returning 503), cross-replica Valkey eng:sse:meta:{session_id} principal checks + Pub/Sub relay, zero-Lua sliding-window rate limits (HTTP 429 / JSON-RPC -32029 + Retry-After), and bounded /health and /ready probes (valkey, nats, db_pool, and 503 when canonical store is unreachable)", source: "@ears: EARS.01.03.e020" }
     - { rule: "memory_search mints RFC 9562 UUIDv7 retrieval_id values via RetrievalTelemetryBatcher with fail-open async batching to memory_retrievals and memory_usage_stats; memory_feedback awaits flush_for_retrieval() before updating score delta", source: "@ears: EARS.01.03.a100" }
     - { rule: "memory_distill enforces self-scoped authorization and a 60s per-(tenant_id, agent_id) Valkey/local cooldown", source: "@ears: EARS.01.03.d400" }
   state_transitions:

@@ -218,7 +218,20 @@ registry:
       files_done: 26
       skipped: []
       depends_on: ["IPLAN-15"]
+    - id: "IPLAN-17"
+      title: "24x7 Production Hardening: SSE Event Gateway, Retention, Rate Limits & OTLP"
+      source_spec: "@spec: SPEC-01"
+      scope: "Event-driven SSE gateway with Valkey session relay, Migration 0015 FK-safe retention & worker sweeps, zero-Lua MULTI/EXEC ZSET rate limiting, LiteLLM/Neo4j circuit breakers, dependency-free OTLP telemetry, /health Valkey/NATS/pool probes, and 24x7 load tests"
+      status: "Completed"
+      status_date: "2026-12-06"
+      complexity: 4
+      session_count: 1
+      sessions_completed: 1
+      files_declared: 29
+      files_done: 29
+      skipped: []
+      depends_on: ["IPLAN-16"]
 
 # Build order (topological): IPLAN-06 (ports) → IPLAN-02 (store) →
-# IPLAN-03/04 (retrieval/distillation) → IPLAN-01 (access) → IPLAN-05/07/08/09 (KB compat, CLI, Multimodal CAS, Virtual Employee Brain) → IPLAN-10 (Wave P0) → IPLAN-11 (Wave P1) → IPLAN-12 (Wave P2) → IPLAN-13 (Wave P3) → IPLAN-14 (PLAN-027 Phase 1) → IPLAN-15 (PLAN-027 Phase 2) → IPLAN-16 (PLAN-027 Phase 3).
-build_order: ["IPLAN-06", "IPLAN-02", "IPLAN-03", "IPLAN-04", "IPLAN-01", "IPLAN-05", "IPLAN-07", "IPLAN-08", "IPLAN-09", "IPLAN-10", "IPLAN-11", "IPLAN-12", "IPLAN-13", "IPLAN-14", "IPLAN-15", "IPLAN-16"]
+# IPLAN-03/04 (retrieval/distillation) → IPLAN-01 (access) → IPLAN-05/07/08/09 (KB compat, CLI, Multimodal CAS, Virtual Employee Brain) → IPLAN-10 (Wave P0) → IPLAN-11 (Wave P1) → IPLAN-12 (Wave P2) → IPLAN-13 (Wave P3) → IPLAN-14 (PLAN-027 Phase 1) → IPLAN-15 (PLAN-027 Phase 2) → IPLAN-16 (PLAN-027 Phase 3) → IPLAN-17 (PLAN-027 Phase 4).
+build_order: ["IPLAN-06", "IPLAN-02", "IPLAN-03", "IPLAN-04", "IPLAN-01", "IPLAN-05", "IPLAN-07", "IPLAN-08", "IPLAN-09", "IPLAN-10", "IPLAN-11", "IPLAN-12", "IPLAN-13", "IPLAN-14", "IPLAN-15", "IPLAN-16", "IPLAN-17"]

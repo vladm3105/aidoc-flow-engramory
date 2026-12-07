@@ -1,3 +1,18 @@
+---
+id: DOC-ENGRAMORY-OBSERVABILITY
+title: "Engramory Observability, OTLP Telemetry & Health Probes"
+kind: runbook
+domain: knowledge-core
+namespace: aidoc
+status: active
+autonomy_tier: green
+watched_paths:
+  - "src/engramory/core/otel.py"
+  - "src/engramory/mcp/server.py"
+  - "src/engramory/workers/runner.py"
+last_verified: "2026-12-06"
+---
+
 # Engramory Observability & Coroot Integration Guide
 
 This document defines the observability architecture, telemetry pipelines, and Coroot APM integration for **Engramory** across local development, stage, and production environments.
@@ -139,3 +154,13 @@ The platform observability endpoints run on the Stage host (`100.98.134.10`):
 | **PostgreSQL Pool Saturation** | $\le 80\%$ connections | Active connections $> 90\%$ max | Critical |
 | **Neo4j Cypher Latency (p95)** | $\le 50\text{ ms}$ | Query latency $> 250\text{ ms}$ | Warning |
 | **Cgroup OOM Kills** | 0 events | Container killed due to OOM (`exit 137`) | Critical |
+
+---
+
+## 6. Dependency-Free OTLP/HTTP Metrics, Traces & Valkey Readiness
+
+When `OTEL_ENABLED=true` and `OTEL_EXPORTER_OTLP_ENDPOINT` is configured (`https://telemetry.int.aiops-flow.io` or `127.0.0.1:4318`), `OtlpTelemetry` (`src/engramory/core/otel.py`) exports OTLP/HTTP JSON payloads to `/v1/metrics` and `/v1/traces` using stdlib and `httpx` with fail-open 2.0s timeouts:
+
+- **Cache & Distillation Counters:** `engramory.cache.hits`, `engramory.cache.misses`, `engramory.embed.cache_saved`, `engramory.distillation.fallbacks`, `engramory.mcp.rate_limited`, and `engramory.worker.retention_pruned`.
+- **Gateway & Worker Gauges/Histograms:** `engramory.mcp.sse_active_sessions`, `engramory.mcp.request_duration_ms`, `engramory.worker.pass_duration_ms`, `engramory.db.pool_size`, and `engramory.db.pool_waiting`.
+- **Readiness Probes (`/health`, `/ready`):** Verify `postgres` (returns HTTP 503 if unreachable), `neo4j`, `valkey` (`ok` or fail-open `degraded`), `nats`, active SSE session count, and live `db_pool` statistics.

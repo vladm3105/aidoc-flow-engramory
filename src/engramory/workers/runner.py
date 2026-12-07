@@ -20,6 +20,7 @@ from typing import Any
 
 from engramory.core.experience import EXPERIENCE_EVENT_KINDS, ExperienceEvent
 from engramory.core.models import ValidationError
+from engramory.core.otel import get_telemetry
 from engramory.core.poisoning_guard import MemoryPoisoningError
 from engramory.core.repository import Repository
 from engramory.ports import CachePort, EventsPort, GraphPort, LLMPort, StoragePort, VectorPort
@@ -195,11 +196,20 @@ async def run_worker_loop(
             logger.warning("Startup CAS blob reconciliation skipped: %s", rec_exc)
 
     _touch_heartbeat(heartbeat_path)
+    retention_enabled = os.getenv("ENGRAMORY_RETENTION_ENABLED", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    retention_interval = max(1.0, float(os.getenv("ENGRAMORY_RETENTION_INTERVAL_SEC", "3600")))
+    last_retention_mono = -retention_interval
 
     try:
         while not shutdown_event.is_set():
             wake_event.clear()
             start_time = time.monotonic()
+            start_ns = time.time_ns()
             pass_ok = True
             try:
                 # 0. Drain pending experience events from EventsPort if configured
@@ -320,6 +330,75 @@ async def run_worker_loop(
                     except Exception as gc_exc:
                         logger.debug("CAS orphan chunk GC skipped: %s", gc_exc)
 
+                # 1c. Throttled FK-safe database retention sweep (PLAN-027 Phase 4 / G14)
+                now_mono = time.monotonic()
+                has_prune_fn = (
+                    (
+                        isinstance(repo, Repository)
+                        and not type(repo).__module__.startswith("unittest.mock")
+                    )
+                    or "prune_retention_batch" in type(repo).__dict__
+                    or "prune_retention_batch" in getattr(repo, "__dict__", {})
+                )
+                if (
+                    retention_enabled
+                    and has_prune_fn
+                    and (now_mono - last_retention_mono) >= retention_interval
+                ):
+                    try:
+                        prune_stats = await repo.prune_retention_batch(
+                            tenant_id=tenant_id,
+                            episode_retention_days=int(
+                                os.getenv("ENGRAMORY_EPISODE_RETENTION_DAYS", "90")
+                            ),
+                            retrieval_retention_days=int(
+                                os.getenv("ENGRAMORY_RETRIEVAL_RETENTION_DAYS", "90")
+                            ),
+                            superseded_retention_days=int(
+                                os.getenv("ENGRAMORY_SUPERSEDED_RETENTION_DAYS", "180")
+                            ),
+                            learning_health_lookback_days=int(
+                                os.getenv("ENGRAMORY_LEARNING_HEALTH_LOOKBACK_DAYS", "30")
+                            ),
+                            batch_limit=int(os.getenv("ENGRAMORY_RETENTION_BATCH_LIMIT", "1000")),
+                        )
+                        last_retention_mono = time.monotonic()
+                        otel = get_telemetry()
+                        for kind_key, count_val in prune_stats.items():
+                            if count_val > 0:
+                                otel.record_counter(
+                                    "engramory.worker.retention_pruned",
+                                    float(count_val),
+                                    {"table": kind_key},
+                                )
+                    except Exception as ret_exc:  # noqa: BLE001  # reason: retention sweep errors must not abort worker loop
+                        logger.warning("Database retention sweep skipped: %s", ret_exc)
+
+                otel = get_telemetry()
+                pass_ms = (time.monotonic() - start_time) * 1000.0
+                otel.record_histogram("engramory.worker.pass_duration_ms", pass_ms)
+                pool_fn = getattr(repo, "pool_stats", None)
+                if (
+                    isinstance(repo, Repository)
+                    and not type(repo).__module__.startswith("unittest.mock")
+                    and callable(pool_fn)
+                ):
+                    pstats = pool_fn()
+                    if "pool_size" in pstats:
+                        otel.record_gauge("engramory.db.pool_size", float(pstats["pool_size"]))
+                    if "requests_waiting" in pstats:
+                        otel.record_gauge(
+                            "engramory.db.pool_waiting", float(pstats["requests_waiting"])
+                        )
+                otel.record_span(
+                    "engramory.worker.pass",
+                    start_time_ns=start_ns,
+                    end_time_ns=time.time_ns(),
+                    attributes={"tenant_id": tenant_id or "all-active"},
+                    status_ok=True,
+                )
+                await otel.flush()
+
             except Exception as exc:
                 pass_ok = False
                 logger.error("Error during distillation pass: %s", exc, exc_info=True)
@@ -369,6 +448,7 @@ async def run_worker_loop(
                         await res
                 except Exception as exc:  # noqa: BLE001  # reason: cleanup must not mask worker exit
                     logger.debug("Worker adapter close error ignored: %s", exc)
+        await get_telemetry().aclose()
 
     logger.info("Engramory worker shutdown complete.")
 

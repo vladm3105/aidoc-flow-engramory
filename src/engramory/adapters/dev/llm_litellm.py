@@ -20,6 +20,8 @@ from typing import Any
 
 import httpx
 
+from engramory.core.circuit_breaker import CircuitBreaker, CircuitOpenError
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "http://localhost:4000/v1"
@@ -52,6 +54,9 @@ class LiteLLMAdapter:
         timeout_sec: float | None = None,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+        cb_failure_threshold: int | None = None,
+        cb_recovery_timeout_sec: float | None = None,
     ) -> None:
         raw_url = base_url or os.getenv("LITELLM_BASE_URL") or DEFAULT_BASE_URL
         clean_url = raw_url.rstrip("/")
@@ -88,6 +93,21 @@ class LiteLLMAdapter:
         self._clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
             weakref.WeakKeyDictionary()
         )
+        thresh = (
+            int(cb_failure_threshold)
+            if cb_failure_threshold is not None
+            else int(os.getenv("ENGRAMORY_LLM_CB_THRESHOLD", "5"))
+        )
+        reset_sec = (
+            float(cb_recovery_timeout_sec)
+            if cb_recovery_timeout_sec is not None
+            else float(os.getenv("ENGRAMORY_LLM_CB_RESET_SEC", "30.0"))
+        )
+        self._breaker = circuit_breaker or CircuitBreaker(
+            "litellm",
+            failure_threshold=thresh,
+            recovery_timeout_sec=reset_sec,
+        )
 
     @property
     def embed_model(self) -> str:
@@ -120,17 +140,25 @@ class LiteLLMAdapter:
     async def _stream_post(
         self, url: str, *, content: bytes, headers: Mapping[str, str]
     ) -> dict[str, Any]:
+        if not self._breaker.allow_request():
+            raise CircuitOpenError("LiteLLMAdapter circuit breaker is open")
         client = self._client()
-        async with client.stream("POST", url, content=content, headers=headers) as resp:
-            resp.raise_for_status()
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes():
-                buf.extend(chunk)
-                if len(buf) > MAX_RESPONSE_BYTES:
-                    raise RuntimeError(
-                        f"LiteLLM response exceeds MAX_RESPONSE_BYTES ({MAX_RESPONSE_BYTES})"
-                    )
-            return json.loads(buf.decode("utf-8"))  # type: ignore[no-any-return]  # reason: json.loads returns Any and caller validates keys
+        try:
+            async with client.stream("POST", url, content=content, headers=headers) as resp:
+                resp.raise_for_status()
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > MAX_RESPONSE_BYTES:
+                        raise RuntimeError(
+                            f"LiteLLM response exceeds MAX_RESPONSE_BYTES ({MAX_RESPONSE_BYTES})"
+                        )
+                parsed = json.loads(buf.decode("utf-8"))
+        except Exception:
+            self._breaker.record_failure()
+            raise
+        self._breaker.record_success()
+        return parsed  # type: ignore[no-any-return]  # reason: json.loads returns Any and caller validates keys
 
     async def _post_json(self, endpoint: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         url = self._validated_url(endpoint)

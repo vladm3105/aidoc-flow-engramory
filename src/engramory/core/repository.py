@@ -524,6 +524,26 @@ class Repository:
         if pool is not None:
             await pool.close()
 
+    def pool_stats(self) -> dict[str, int]:
+        """Return non-blocking connection pool metrics for the current running loop, if any."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return {}
+        pool = self._pools.get(loop)
+        if pool is None or getattr(pool, "closed", False):
+            return {}
+        get_stats = getattr(pool, "get_stats", None)
+        if not callable(get_stats):
+            return {}
+        try:
+            raw = get_stats()
+            if isinstance(raw, Mapping):
+                return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float))}
+        except Exception as exc:  # noqa: BLE001  # reason: pool telemetry inspection is best-effort
+            logger.debug("Pool stats unavailable: %s", exc)
+        return {}
+
     @asynccontextmanager
     async def _conn(
         self,
@@ -4052,6 +4072,139 @@ class Repository:
                             {"tenant_id": tenant_id, "memory_id": mid, "cnt": cnt},
                         )
         return inserted
+
+    async def prune_retention_batch(
+        self,
+        *,
+        tenant_id: str | None = None,
+        episode_retention_days: int = 90,
+        retrieval_retention_days: int = 90,
+        superseded_retention_days: int = 180,
+        learning_health_lookback_days: int = 30,
+        batch_limit: int = 1000,
+    ) -> dict[str, int]:
+        """Bounded FK-safe retention pruning across reflected episodes, unrated retrievals,
+        and long-superseded memories without touching audit_records or active durable memory."""
+        ep_days = max(1, int(episode_retention_days), int(learning_health_lookback_days))
+        ret_days = max(1, int(retrieval_retention_days))
+        sup_days = max(1, int(superseded_retention_days))
+        cap = max(1, min(int(batch_limit), 5000))
+        params = {
+            "tenant_id": tenant_id,
+            "ep_days": ep_days,
+            "ret_days": ret_days,
+            "sup_days": sup_days,
+            "batch_limit": cap,
+        }
+        async with self._conn(tenant_id=tenant_id, worker_sweep=(tenant_id is None)) as conn:
+            cur_ep = await conn.execute(
+                """
+                WITH candidate_eps AS (
+                    SELECT e.id
+                    FROM episodes e
+                    LEFT JOIN LATERAL (
+                        SELECT ARRAY(
+                            SELECT DISTINCT val
+                            FROM (
+                                SELECT NULLIF(
+                                    btrim(
+                                        ap.standing_preferences
+                                        #>> '{brain_config,active_brain_variant}'
+                                    ),
+                                    ''
+                                ) AS val
+                                UNION ALL
+                                SELECT jsonb_object_keys(
+                                    CASE
+                                        WHEN jsonb_typeof(
+                                            ap.standing_preferences
+                                            #> '{brain_config,brain_variants}'
+                                        ) = 'object'
+                                        THEN
+                                            ap.standing_preferences
+                                            #> '{brain_config,brain_variants}'
+                                        ELSE '{}'::jsonb
+                                    END
+                                )
+                            ) u
+                            WHERE val IS NOT NULL
+                        ) AS variants
+                        FROM agent_profiles ap
+                        WHERE ap.tenant_id = e.tenant_id AND ap.agent_id = e.agent_id
+                    ) cfg ON true
+                    WHERE (%(tenant_id)s::text IS NULL OR e.tenant_id = %(tenant_id)s)
+                      AND e.ts < now() - make_interval(days => %(ep_days)s)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM unnest(
+                              CASE
+                                  WHEN cfg.variants IS NOT NULL AND cardinality(cfg.variants) > 0
+                                  THEN cfg.variants
+                                  ELSE ARRAY['default']::text[]
+                              END
+                          ) AS req(v)
+                          WHERE NOT EXISTS (
+                              SELECT 1
+                              FROM memories m
+                              WHERE m.tenant_id = e.tenant_id
+                                AND m.agent_id = e.agent_id
+                                AND m.provenance ? 'episode_id'
+                                AND m.provenance->>'episode_id' = e.id::text
+                                AND coalesce(m.provenance->>'brain_variant', 'default') = req.v
+                          )
+                      )
+                    ORDER BY e.ts ASC
+                    LIMIT %(batch_limit)s
+                )
+                DELETE FROM episodes e
+                USING candidate_eps c
+                WHERE e.id = c.id
+                """,
+                params,
+            )
+            cur_ret = await conn.execute(
+                """
+                WITH del_ret AS (
+                    SELECT id
+                    FROM memory_retrievals
+                    WHERE (%(tenant_id)s::text IS NULL OR tenant_id = %(tenant_id)s)
+                      AND feedback IS NULL
+                      AND retrieved_at < now() - make_interval(days => %(ret_days)s)
+                    ORDER BY retrieved_at ASC
+                    LIMIT %(batch_limit)s
+                )
+                DELETE FROM memory_retrievals r
+                USING del_ret d
+                WHERE r.id = d.id
+                """,
+                params,
+            )
+            cur_mem = await conn.execute(
+                """
+                WITH del_mem AS (
+                    SELECT m.id
+                    FROM memories m
+                    WHERE (%(tenant_id)s::text IS NULL OR m.tenant_id = %(tenant_id)s)
+                      AND m.status = 'superseded'
+                      AND m.valid_to IS NOT NULL
+                      AND m.valid_to < now() - make_interval(days => %(sup_days)s)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_retrievals r WHERE r.memory_id = m.id
+                      )
+                    ORDER BY (m.type <> 'episodic'), m.valid_to ASC
+                    LIMIT %(batch_limit)s
+                )
+                DELETE FROM memories m
+                USING del_mem d
+                WHERE m.id = d.id
+                """,
+                params,
+            )
+        return {
+            "episodes_pruned": int(cur_ep.rowcount or 0),
+            "retrievals_pruned": int(cur_ret.rowcount or 0),
+            "memories_pruned": int(cur_mem.rowcount or 0),
+        }
 
 
 def _episode_params(episode: Episode) -> dict[str, Any]:

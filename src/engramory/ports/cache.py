@@ -12,7 +12,7 @@ entries must never cause data loss or stale reads (strict fail-open contract).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Protocol
 
 
@@ -80,6 +80,26 @@ class CachePort(Protocol):
 
     async def ping(self) -> bool:
         """Bounded readiness check returning True iff cache backend answers PING."""
+        ...
+
+    async def sliding_window_allow(
+        self,
+        *,
+        key: str,
+        now_ms: int,
+        window_ms: int,
+        limit: int,
+        member: str,
+    ) -> tuple[bool, int, int]:
+        """Evaluate a sorted-set sliding window returning (allowed, remaining, retry_after_sec)."""
+        ...
+
+    async def publish(self, *, channel: str, payload: bytes) -> int:
+        """Publish bytes payload to a pub/sub channel (fail-open returning 0)."""
+        ...
+
+    def subscribe_channel(self, *, channel: str) -> AsyncIterator[bytes]:
+        """Yield payload bytes published to ``channel``."""
         ...
 
     async def close(self) -> None:

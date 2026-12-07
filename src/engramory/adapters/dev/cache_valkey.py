@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import urllib.parse
 import weakref
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -241,6 +242,92 @@ class ValkeyCacheAdapter:
             logger.warning("Valkey ping failed (%s): %s", self._safe_url, exc)
             await self._reset_loop_client()
             return False
+
+    async def sliding_window_allow(
+        self,
+        *,
+        key: str,
+        now_ms: int,
+        window_ms: int,
+        limit: int,
+        member: str,
+    ) -> tuple[bool, int, int]:
+        """Zero-Lua MULTI/EXEC ZSET sliding-window rate limiter (fail-open on Valkey outage)."""
+        safe_limit = max(1, int(limit))
+        safe_window_ms = max(1, int(window_ms))
+        cutoff = int(now_ms) - safe_window_ms
+        member_bytes = member.encode("utf-8")
+        try:
+            client = self._client()
+            async with client.pipeline(transaction=True) as pipe:
+                pipe.zremrangebyscore(key, "-inf", cutoff)
+                pipe.zcard(key)
+                pipe.zrange(key, 0, 0, withscores=True)
+                pipe.zadd(key, {member_bytes: float(now_ms)})
+                pipe.pexpire(key, safe_window_ms)
+                results = await pipe.execute()
+            prior_count = int(results[1] or 0)
+            oldest_entries = results[2] or []
+            if prior_count >= safe_limit:
+                try:
+                    await client.zrem(key, member_bytes)
+                except (RedisError, OSError, TimeoutError):
+                    pass
+                retry_after = max(1, math.ceil(safe_window_ms / 1000.0))
+                if oldest_entries:
+                    oldest_score = float(oldest_entries[0][1])
+                    wait_ms = max(1.0, (oldest_score + safe_window_ms) - float(now_ms))
+                    retry_after = max(1, math.ceil(wait_ms / 1000.0))
+                return False, 0, retry_after
+            return True, max(0, safe_limit - prior_count - 1), 0
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Valkey sliding_window_allow failed (%s): %s", self._safe_url, exc)
+            await self._reset_loop_client()
+            return True, safe_limit, 0
+
+    async def publish(self, *, channel: str, payload: bytes) -> int:
+        try:
+            res: int = await self._client().publish(channel, payload)
+            return int(res)
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Valkey publish failed (%s): %s", self._safe_url, exc)
+            await self._reset_loop_client()
+            return 0
+
+    async def subscribe_channel(self, *, channel: str) -> AsyncIterator[bytes]:
+        sub_client: aioredis.Redis | None = None
+        pubsub: Any | None = None
+        try:
+            sub_client = aioredis.Redis.from_url(
+                self._url,
+                decode_responses=False,
+                socket_connect_timeout=self._connect_timeout,
+                socket_timeout=None,
+                retry_on_timeout=False,
+            )
+            pubsub = sub_client.pubsub(ignore_subscribe_messages=True)
+            await pubsub.subscribe(channel)
+            async for msg in pubsub.listen():
+                if not isinstance(msg, dict) or msg.get("type") != "message":
+                    continue
+                data = msg.get("data")
+                if data is not None:
+                    yield self._as_bytes(data)
+        except asyncio.CancelledError:
+            raise
+        except (RedisError, OSError, TimeoutError) as exc:
+            logger.warning("Valkey subscribe_channel failed (%s): %s", self._safe_url, exc)
+        finally:
+            cleanups = []
+            if pubsub is not None:
+                cleanups.extend([lambda: pubsub.unsubscribe(channel), pubsub.aclose])
+            if sub_client is not None:
+                cleanups.append(sub_client.aclose)
+            for fn in cleanups:
+                try:
+                    await fn()
+                except Exception as exc:  # noqa: BLE001  # reason: best-effort pubsub cleanup
+                    logger.debug("Valkey pubsub cleanup error (%s): %s", self._safe_url, exc)
 
     async def close(self) -> None:
         items = list(self._clients.items())
