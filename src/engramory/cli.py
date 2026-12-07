@@ -296,12 +296,16 @@ def _run_with_surface(
         storage=getattr(adapters, "storage", None),
         cache=getattr(adapters, "cache", None),
         events=getattr(adapters, "events", None),
+        vector=getattr(adapters, "vector", None),
     )
 
     async def _runner() -> dict[str, Any]:
         try:
             return await op(surface, config.ctx)
         finally:
+            res_aclose = surface._close_telemetry()
+            if inspect.isawaitable(res_aclose):
+                await res_aclose
             await _close_adapters(adapters, repo=repo)
 
     payload = asyncio.run(_runner())
@@ -716,6 +720,7 @@ def _cmd_knowledge_blob_get(args: argparse.Namespace) -> int:
         storage=getattr(adapters, "storage", None),
         cache=getattr(adapters, "cache", None),
         events=getattr(adapters, "events", None),
+        vector=getattr(adapters, "vector", None),
     )
     out_path = resolve_confined_repo_path(args.out)
 
@@ -779,6 +784,16 @@ def _cmd_worker_start(args: argparse.Namespace) -> int:
         "interval_sec": interval,
         "tenant_id": tenant_id,
     }
+    graph_adapter = getattr(adapters, "graph", None)
+    if graph_adapter is not None:
+        try:
+            params = inspect.signature(start_daemon).parameters
+            if "graph" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                worker_kwargs["graph"] = graph_adapter
+        except (TypeError, ValueError):
+            pass
     if getattr(adapters, "cache", None) is not None:
         worker_kwargs["cache"] = adapters.cache
     return start_daemon(repo, **worker_kwargs)
@@ -1270,6 +1285,7 @@ def _cmd_mcp_serve(args: argparse.Namespace) -> int:
         storage=getattr(adapters, "storage", None),
         cache=getattr(adapters, "cache", None),
         events=getattr(adapters, "events", None),
+        vector=getattr(adapters, "vector", None),
     )
 
     async def do_ingest(
@@ -1312,13 +1328,23 @@ def _cmd_mcp_serve(args: argparse.Namespace) -> int:
         try:
             server.run_sse(host=host, port=port)
         finally:
-            asyncio.run(_close_adapters(adapters, repo=repo))
+
+            async def _close_sse() -> None:
+                res_aclose = surface._close_telemetry()
+                if inspect.isawaitable(res_aclose):
+                    await res_aclose
+                await _close_adapters(adapters, repo=repo)
+
+            asyncio.run(_close_sse())
     else:
 
         async def _serve_stdio() -> None:
             try:
                 await server.run_stdio()
             finally:
+                res_aclose = surface._close_telemetry()
+                if inspect.isawaitable(res_aclose):
+                    await res_aclose
                 await _close_adapters(adapters, repo=repo)
 
         asyncio.run(_serve_stdio())
@@ -2385,6 +2411,7 @@ def _cmd_memory_ingest_event(args: argparse.Namespace) -> int:
         storage=getattr(adapters, "storage", None),
         cache=getattr(adapters, "cache", None),
         events=getattr(adapters, "events", None),
+        vector=getattr(adapters, "vector", None),
     )
 
     async def _run() -> dict[str, Any]:

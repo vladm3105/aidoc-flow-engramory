@@ -205,7 +205,20 @@ registry:
       files_done: 24
       skipped: []
       depends_on: ["IPLAN-14"]
+    - id: "IPLAN-16"
+      title: "L2 GraphRAG Isolation, Multi-Worker Leases & Async Retrieval Telemetry"
+      source_spec: "@spec: SPEC-03"
+      scope: "Scope-isolated L2 MEMORY GraphRAG projection and provenance anchor expansion, Valkey/PG distributed reflect leases, advisory consolidate locks, debounced NATS wake listener, self-scoped memory_distill tool, and async UUIDv7 RetrievalTelemetryBatcher"
+      status: "Completed"
+      status_date: "2026-12-06"
+      complexity: 4
+      session_count: 1
+      sessions_completed: 1
+      files_declared: 26
+      files_done: 26
+      skipped: []
+      depends_on: ["IPLAN-15"]
 
 # Build order (topological): IPLAN-06 (ports) → IPLAN-02 (store) →
-# IPLAN-03/04 (retrieval/distillation) → IPLAN-01 (access) → IPLAN-05/07/08/09 (KB compat, CLI, Multimodal CAS, Virtual Employee Brain) → IPLAN-10 (Wave P0) → IPLAN-11 (Wave P1) → IPLAN-12 (Wave P2) → IPLAN-13 (Wave P3) → IPLAN-14 (PLAN-027 Phase 1) → IPLAN-15 (PLAN-027 Phase 2).
-build_order: ["IPLAN-06", "IPLAN-02", "IPLAN-03", "IPLAN-04", "IPLAN-01", "IPLAN-05", "IPLAN-07", "IPLAN-08", "IPLAN-09", "IPLAN-10", "IPLAN-11", "IPLAN-12", "IPLAN-13", "IPLAN-14", "IPLAN-15"]
+# IPLAN-03/04 (retrieval/distillation) → IPLAN-01 (access) → IPLAN-05/07/08/09 (KB compat, CLI, Multimodal CAS, Virtual Employee Brain) → IPLAN-10 (Wave P0) → IPLAN-11 (Wave P1) → IPLAN-12 (Wave P2) → IPLAN-13 (Wave P3) → IPLAN-14 (PLAN-027 Phase 1) → IPLAN-15 (PLAN-027 Phase 2) → IPLAN-16 (PLAN-027 Phase 3).
+build_order: ["IPLAN-06", "IPLAN-02", "IPLAN-03", "IPLAN-04", "IPLAN-01", "IPLAN-05", "IPLAN-07", "IPLAN-08", "IPLAN-09", "IPLAN-10", "IPLAN-11", "IPLAN-12", "IPLAN-13", "IPLAN-14", "IPLAN-15", "IPLAN-16"]

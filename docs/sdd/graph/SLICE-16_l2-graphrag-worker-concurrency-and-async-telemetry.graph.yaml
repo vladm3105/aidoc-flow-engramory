@@ -1,0 +1,232 @@
+# SLICE-16_l2-graphrag-worker-concurrency-and-async-telemetry.graph.yaml — Layer 08 Graph Slice
+
+schema_version: 2.0-graph
+slice_id: IPLAN-16_l2-graphrag-worker-concurrency-and-async-telemetry
+initiative_ref: INIT-16_l2-graphrag-worker-concurrency-and-async-telemetry
+metadata:
+  author: Antigravity + Operator
+  created_date: '2026-12-06'
+  last_updated: '2026-12-06'
+  status: Completed
+  framework_version: 0.96.25
+  description: Machine-executable DAG and SAGA rollback for PLAN-027 Phase 3 (CHG-016 / pc-task-1453)
+  layer: 08_IPLAN
+  flow: sdd_to_code
+  flow_code: SDD2C
+  tdd_consistency:
+    status: complete
+    coverage_percentage: 85
+nodes:
+- id: CHG-016
+  type: change_request
+  title: "L2 GraphRAG Isolation, Multi-Worker Leases & Async Retrieval Telemetry (PLAN-027 TASK-3 / pc-task-1453)"
+  properties:
+    change_level: C2
+    flow_code: SDD2C
+    status: Completed
+    execution_status: DONE
+    files_to_touch:
+    - docs/archive/CHG-016/SPEC-01_access_surface_v1.7.yaml
+    - docs/archive/CHG-016/SPEC-03_retrieval_graph_v1.3.yaml
+    - docs/archive/CHG-016/SPEC-04_distillation_engine_v1.4.yaml
+    - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
+    - docs/sdd/06_SPEC/SPEC-03_retrieval_graph.yaml
+    - docs/sdd/06_SPEC/SPEC-04_distillation_engine.yaml
+    - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
+    - docs/sdd/08_IPLAN/IPLAN-16_l2-graphrag-worker-concurrency-and-async-telemetry.swf.yaml
+    - docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml
+    - docs/sdd/graph/SLICE-16_l2-graphrag-worker-concurrency-and-async-telemetry.graph.yaml
+    - src/engramory/ports/graph.py
+    - src/engramory/core/memory_cache.py
+    - src/engramory/core/repository.py
+    - src/engramory/core/telemetry_batcher.py
+    - src/engramory/adapters/dev/graph_neo4j.py
+    - src/engramory/workers/graph_projection.py
+    - src/engramory/workers/distillation.py
+    - src/engramory/workers/runner.py
+    - src/engramory/access/authz.py
+    - src/engramory/access/surface.py
+    - src/engramory/mcp/server.py
+    - src/engramory/cli.py
+    - docs/ARCHITECTURE.md
+    - tests/security/test_failclosed.py
+    - tests/unit/test_plan027_phase3_unit.py
+    - tests/integration/test_plan027_phase3.py
+- id: TDD.01.04.d400
+  type: test_fixture
+  title: "TDD-01/03/04 Verification Contract for L2 GraphRAG, Distributed Leases, Wake Listener & Async Telemetry"
+  properties:
+    test_file: tests/integration/test_plan027_phase3.py
+- id: TASK.08.16.a001
+  type: task_action
+  title: "Phase 3-1: SDD Archive, SPEC-01/03/04 Bumps & CHG-016/IPLAN-16/SLICE-16"
+  action: apply_patch
+  target_file: docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml
+  target_files: &id001
+  - docs/archive/CHG-016/SPEC-01_access_surface_v1.7.yaml
+  - docs/archive/CHG-016/SPEC-03_retrieval_graph_v1.3.yaml
+  - docs/archive/CHG-016/SPEC-04_distillation_engine_v1.4.yaml
+  - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
+  - docs/sdd/06_SPEC/SPEC-03_retrieval_graph.yaml
+  - docs/sdd/06_SPEC/SPEC-04_distillation_engine.yaml
+  - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
+  - docs/sdd/08_IPLAN/IPLAN-16_l2-graphrag-worker-concurrency-and-async-telemetry.swf.yaml
+  - docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml
+  - docs/sdd/graph/SLICE-16_l2-graphrag-worker-concurrency-and-async-telemetry.graph.yaml
+  depends_on: []
+  command: task sdd:check
+  compensation: git checkout d6a2bb6 -- docs/sdd/ && rm -rf docs/archive/CHG-016
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id001
+- id: TASK.08.16.a001_rollback
+  type: task_action
+  title: Rollback Phase 3-1 SDD Archive & CHG-016 Artifacts
+  action: run_script
+  target_file: docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml
+  target_files: *id001
+  command: git checkout d6a2bb6 -- docs/sdd/ && rm -rf docs/archive/CHG-016
+  properties:
+    saga_step: compensate_task_a001
+- id: TASK.08.16.a002
+  type: task_action
+  title: "Phase 3-2: GraphPort/PG/Neo4j Isolation, Leases, Wake Listener & TelemetryBatcher"
+  action: apply_patch
+  target_file: src/engramory/core/telemetry_batcher.py
+  target_files: &id002
+  - src/engramory/ports/graph.py
+  - src/engramory/core/memory_cache.py
+  - src/engramory/core/repository.py
+  - src/engramory/core/telemetry_batcher.py
+  - src/engramory/adapters/dev/graph_neo4j.py
+  - src/engramory/workers/graph_projection.py
+  - src/engramory/workers/distillation.py
+  - src/engramory/workers/runner.py
+  depends_on:
+  - TASK.08.16.a001
+  command: uv run pytest -q tests/unit/test_no_vendor_imports.py tests/unit/test_plan027_phase3_unit.py
+  compensation: git checkout d6a2bb6 -- src/engramory/ports/ src/engramory/core/ src/engramory/adapters/ src/engramory/workers/
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id002
+- id: TASK.08.16.a002_rollback
+  type: task_action
+  title: Rollback Phase 3-2 Core/Adapters/Workers
+  action: run_script
+  target_file: src/engramory/core/telemetry_batcher.py
+  target_files: *id002
+  command: git checkout d6a2bb6 -- src/engramory/ports/ src/engramory/core/ src/engramory/adapters/ src/engramory/workers/
+  properties:
+    saga_step: compensate_task_a002
+- id: TASK.08.16.a003
+  type: task_action
+  title: "Phase 3-3: Wire memory_distill, Provenance Expansion & Async Telemetry Across Surface/MCP/CLI"
+  action: apply_patch
+  target_file: src/engramory/access/surface.py
+  target_files: &id003
+  - src/engramory/access/authz.py
+  - src/engramory/access/surface.py
+  - src/engramory/mcp/server.py
+  - src/engramory/cli.py
+  depends_on:
+  - TASK.08.16.a002
+  command: uv run pytest -q tests/unit/ tests/security/
+  compensation: git checkout d6a2bb6 -- src/engramory/access/ src/engramory/mcp/ src/engramory/cli.py
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id003
+- id: TASK.08.16.a003_rollback
+  type: task_action
+  title: Rollback Phase 3-3 Surface/MCP/CLI
+  action: run_script
+  target_file: src/engramory/access/surface.py
+  target_files: *id003
+  command: git checkout d6a2bb6 -- src/engramory/access/ src/engramory/mcp/ src/engramory/cli.py
+  properties:
+    saga_step: compensate_task_a003
+- id: TASK.08.16.a004
+  type: task_action
+  title: "Phase 3-4: Architecture Docs Sync, Unit/Security & Live PG18/Valkey Integration Tests"
+  action: apply_patch
+  target_file: tests/integration/test_plan027_phase3.py
+  target_files: &id004
+  - docs/ARCHITECTURE.md
+  - tests/security/test_failclosed.py
+  - tests/unit/test_plan027_phase3_unit.py
+  - tests/integration/test_plan027_phase3.py
+  depends_on:
+  - TASK.08.16.a003
+  command: task doctor && task check && task sdd:check && task ci
+  compensation: git checkout d6a2bb6 -- docs/ARCHITECTURE.md tests/
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id004
+- id: TASK.08.16.a004_rollback
+  type: task_action
+  title: Rollback Phase 3-4 Docs & Tests
+  action: run_script
+  target_file: tests/integration/test_plan027_phase3.py
+  target_files: *id004
+  command: git checkout d6a2bb6 -- docs/ARCHITECTURE.md tests/
+  properties:
+    saga_step: compensate_task_a004
+edges:
+- from: CHG-016
+  to: TASK.08.16.a001
+  relation: authorized_by
+  notes: CHG-016 authorizes Phase 3-1 SDD archive, spec updates, and CHG-016 baseline
+- from: CHG-016
+  to: TASK.08.16.a002
+  relation: authorized_by
+  notes: CHG-016 authorizes Phase 3-2 L2 GraphRAG isolation, worker leases, and async telemetry batcher
+- from: CHG-016
+  to: TASK.08.16.a003
+  relation: authorized_by
+  notes: CHG-016 authorizes Phase 3-3 memory_distill, provenance expansion, and surface/MCP/CLI wiring
+- from: CHG-016
+  to: TASK.08.16.a004
+  relation: authorized_by
+  notes: CHG-016 authorizes Phase 3-4 docs sync and full unit/security/integration verification
+- from: TASK.08.16.a002
+  to: TASK.08.16.a001
+  relation: verifies
+  properties:
+    verification_type: preflight_attestation
+- from: TASK.08.16.a003
+  to: TASK.08.16.a002
+  relation: verifies
+  properties:
+    verification_type: preflight_attestation
+- from: TASK.08.16.a004
+  to: TASK.08.16.a003
+  relation: verifies
+  properties:
+    verification_type: preflight_attestation
+- from: TASK.08.16.a001
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.16.a002
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.16.a003
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.16.a004
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.16.a001
+  to: TASK.08.16.a001_rollback
+  relation: compensated_by
+- from: TASK.08.16.a002
+  to: TASK.08.16.a002_rollback
+  relation: compensated_by
+- from: TASK.08.16.a003
+  to: TASK.08.16.a003_rollback
+  relation: compensated_by
+- from: TASK.08.16.a004
+  to: TASK.08.16.a004_rollback
+  relation: compensated_by

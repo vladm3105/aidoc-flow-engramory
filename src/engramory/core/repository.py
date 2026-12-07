@@ -279,7 +279,7 @@ def _graph_relation_conflict_where() -> str:
 
 
 def _graph_node_visibility_where(alias: str) -> str:
-    """Strict tenant/project/domain/scope filter for graph nodes at every hop (C3)."""
+    """Strict tenant/project/domain/scope/agent filter for graph nodes at every hop (C3)."""
     return f"""(
         (
             %(project_id)s::text IS NULL
@@ -304,6 +304,10 @@ def _graph_node_visibility_where(alias: str) -> str:
             %(project_id)s::text IS NOT NULL
             AND {alias}.properties->>'project_id' = %(project_id)s
         )
+    )
+    AND (
+        COALESCE({alias}.properties->>'scope', '') <> 'agent'
+        OR (%(agent_id)s::text IS NOT NULL AND {alias}.properties->>'agent_id' = %(agent_id)s)
     )"""
 
 
@@ -2914,7 +2918,7 @@ class Repository:
                 SELECT id FROM graph_entities
                 WHERE tenant_id = %(tenant_id)s
                   AND properties->>'project_id' = %(project_id)s
-                  AND entity_type NOT IN ('DOCUMENT', 'SECTION', 'MEDIA_BLOB', 'CONCEPT')
+                  AND entity_type NOT IN ('DOCUMENT', 'SECTION', 'MEDIA_BLOB', 'CONCEPT', 'MEMORY')
                   AND NOT id = ANY(%(active_ids)s::text[])
                 """
                 cur = await conn.execute(
@@ -3055,6 +3059,7 @@ class Repository:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
     ) -> Sequence[Mapping[str, Any]]:
         """Return bidirectional neighbor nodes reachable from `id` within `depth` hops."""
         safe_depth = max(1, min(depth, 6))
@@ -3153,6 +3158,7 @@ class Repository:
                         "rel": rel,
                         "project_id": project_id,
                         "domain_id": domain_id,
+                        "agent_id": agent_id,
                         "has_scope_filter": allowed_scopes is not None,
                         **scope_flags,
                         "max_depth": safe_depth,
@@ -3170,6 +3176,8 @@ class Repository:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
+        exclude_memory: bool = True,
     ) -> Sequence[Mapping[str, Any]]:
         """Return upstream ancestor nodes reachable from `id` (directed out-edges src -> dst)."""
         safe_depth = max(1, min(depth, 10))
@@ -3199,6 +3207,13 @@ class Repository:
                               ON dst_e.tenant_id = r.tenant_id AND dst_e.id = r.dst_id
                             WHERE r.tenant_id = %(tenant_id)s
                               AND (r.src_id = %(id)s OR r.src_id = %(prefixed_id)s)
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      src_e.entity_type <> 'MEMORY'
+                                      AND dst_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {src_vis}
                               AND {dst_vis}
                               AND {edge_vis}
@@ -3213,6 +3228,13 @@ class Repository:
                             WHERE r.tenant_id = %(tenant_id)s
                               AND l.depth < %(max_depth)s
                               AND NOT (r.dst_id = ANY(l.path))
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      mid_e.entity_type <> 'MEMORY'
+                                      AND nxt_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {mid_vis}
                               AND {nxt_vis}
                               AND {edge_vis}
@@ -3221,6 +3243,7 @@ class Repository:
                         FROM lineage l
                         JOIN graph_entities e ON e.tenant_id = %(tenant_id)s AND e.id = l.dst_id
                         WHERE e.id <> %(id)s AND e.id <> %(prefixed_id)s
+                          AND (%(exclude_memory)s::boolean IS FALSE OR e.entity_type <> 'MEMORY')
                           AND {end_vis}
                         ORDER BY e.id ASC
                         """,
@@ -3237,6 +3260,8 @@ class Repository:
                         "prefixed_id": prefixed_id,
                         "project_id": project_id,
                         "domain_id": domain_id,
+                        "agent_id": agent_id,
+                        "exclude_memory": exclude_memory,
                         "has_scope_filter": allowed_scopes is not None,
                         **scope_flags,
                         "max_depth": safe_depth,
@@ -3254,6 +3279,8 @@ class Repository:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
+        exclude_memory: bool = True,
     ) -> Sequence[Mapping[str, Any]]:
         """Return downstream descendant nodes reachable from `id` (directed in-edges dst <- src)."""
         safe_depth = max(1, min(depth, 10))
@@ -3283,6 +3310,13 @@ class Repository:
                               ON dst_e.tenant_id = r.tenant_id AND dst_e.id = r.dst_id
                             WHERE r.tenant_id = %(tenant_id)s
                               AND (r.dst_id = %(id)s OR r.dst_id = %(prefixed_id)s)
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      src_e.entity_type <> 'MEMORY'
+                                      AND dst_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {src_vis}
                               AND {dst_vis}
                               AND {edge_vis}
@@ -3297,6 +3331,13 @@ class Repository:
                             WHERE r.tenant_id = %(tenant_id)s
                               AND b.depth < %(max_depth)s
                               AND NOT (r.src_id = ANY(b.path))
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      mid_e.entity_type <> 'MEMORY'
+                                      AND nxt_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {mid_vis}
                               AND {nxt_vis}
                               AND {edge_vis}
@@ -3305,6 +3346,7 @@ class Repository:
                         FROM blast b
                         JOIN graph_entities e ON e.tenant_id = %(tenant_id)s AND e.id = b.src_id
                         WHERE e.id <> %(id)s AND e.id <> %(prefixed_id)s
+                          AND (%(exclude_memory)s::boolean IS FALSE OR e.entity_type <> 'MEMORY')
                           AND {end_vis}
                         ORDER BY e.id ASC
                         """,
@@ -3321,6 +3363,8 @@ class Repository:
                         "prefixed_id": prefixed_id,
                         "project_id": project_id,
                         "domain_id": domain_id,
+                        "agent_id": agent_id,
+                        "exclude_memory": exclude_memory,
                         "has_scope_filter": allowed_scopes is not None,
                         **scope_flags,
                         "max_depth": safe_depth,
@@ -3697,8 +3741,21 @@ class Repository:
         min_age_days: int = 30,
     ) -> dict[str, Any]:
         """Soft-merge duplicate memories and expire stale low-confidence rows in one transaction."""
+        lock_key = (
+            f"consolidate:{tenant_id}:{agent_id or ''}:{project_id or ''}:"
+            f"{domain_id or ''}:{scope or ''}"
+        )
         async with self._conn(tenant_id=tenant_id) as conn:
             async with conn.transaction():
+                lock_row = await (
+                    await conn.execute(
+                        "SELECT pg_try_advisory_xact_lock("
+                        "hashtextextended(%(lock_key)s, 0)) AS locked",
+                        {"lock_key": lock_key},
+                    )
+                ).fetchone()
+                if lock_row is not None and "locked" in lock_row and not bool(lock_row["locked"]):
+                    return {"merged": 0, "expired": 0, "skipped_locked": True}
                 cur_merge = await conn.execute(
                     """
                     WITH ranked AS (
@@ -3877,6 +3934,124 @@ class Repository:
                         )
                     created_ids.append(mem_id)
         return created_ids
+
+    async def acquire_distillation_lease(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        owner_id: str,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        """Acquire or renew a short-TTL per-(tenant, agent) lease in public.distillation_leases."""
+        ttl = max(1, int(ttl_seconds))
+        async with self._conn(tenant_id=tenant_id) as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    INSERT INTO public.distillation_leases
+                        (tenant_id, agent_id, owner_id, expires_at)
+                    VALUES (
+                        %(tenant_id)s,
+                        %(agent_id)s,
+                        %(owner_id)s,
+                        now() + make_interval(secs => %(ttl)s)
+                    )
+                    ON CONFLICT (tenant_id, agent_id)
+                    DO UPDATE SET
+                        owner_id = EXCLUDED.owner_id,
+                        expires_at = EXCLUDED.expires_at
+                    WHERE public.distillation_leases.expires_at <= now()
+                       OR public.distillation_leases.owner_id = EXCLUDED.owner_id
+                    RETURNING owner_id
+                    """,
+                    {
+                        "tenant_id": tenant_id,
+                        "agent_id": agent_id,
+                        "owner_id": owner_id,
+                        "ttl": ttl,
+                    },
+                )
+            ).fetchone()
+            return row is not None and str(row.get("owner_id") or "") == owner_id
+
+    async def release_distillation_lease(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        owner_id: str,
+    ) -> None:
+        """Release a per-(tenant, agent) distillation lease if still owned by ``owner_id``."""
+        async with self._conn(tenant_id=tenant_id) as conn:
+            await conn.execute(
+                """
+                DELETE FROM public.distillation_leases
+                WHERE tenant_id = %(tenant_id)s
+                  AND agent_id = %(agent_id)s
+                  AND owner_id = %(owner_id)s
+                """,
+                {"tenant_id": tenant_id, "agent_id": agent_id, "owner_id": owner_id},
+            )
+
+    async def flush_retrieval_batch(
+        self,
+        *,
+        tenant_id: str,
+        records: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Persist batched retrievals and memory_usage_stats without locking memories."""
+        if not records:
+            return 0
+        counts: dict[str, int] = {}
+        inserted = 0
+        async with self._conn(tenant_id=tenant_id) as conn:
+            async with conn.transaction():
+                for rec in records:
+                    rid = str(rec["id"])
+                    mid = str(rec["memory_id"])
+                    aid = str(rec["agent_id"])
+                    pid = rec.get("project_id")
+                    cur = await conn.execute(
+                        """
+                        INSERT INTO memory_retrievals
+                            (id, memory_id, tenant_id, agent_id, project_id)
+                        VALUES (
+                            %(id)s::uuid, %(memory_id)s::uuid, %(tenant_id)s,
+                            %(agent_id)s, %(project_id)s
+                        )
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        {
+                            "id": rid,
+                            "memory_id": mid,
+                            "tenant_id": tenant_id,
+                            "agent_id": aid,
+                            "project_id": pid,
+                        },
+                    )
+                    rc = int(cur.rowcount or 0)
+                    if rc == 1:
+                        inserted += 1
+                        counts[mid] = counts.get(mid, 0) + 1
+                if counts:
+                    for mid, cnt in sorted(counts.items()):
+                        await conn.execute(
+                            """
+                            INSERT INTO public.memory_usage_stats
+                                (tenant_id, memory_id, retrieval_count, last_retrieved_at)
+                            VALUES (%(tenant_id)s, %(memory_id)s::uuid, %(cnt)s, now())
+                            ON CONFLICT (tenant_id, memory_id)
+                            DO UPDATE SET
+                                retrieval_count = (
+                                    public.memory_usage_stats.retrieval_count
+                                    + EXCLUDED.retrieval_count
+                                ),
+                                last_retrieved_at = now()
+                            """,
+                            {"tenant_id": tenant_id, "memory_id": mid, "cnt": cnt},
+                        )
+        return inserted
 
 
 def _episode_params(episode: Episode) -> dict[str, Any]:

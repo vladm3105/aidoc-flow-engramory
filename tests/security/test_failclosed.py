@@ -72,6 +72,7 @@ _SURFACE_CALLERS: dict[str, Callable[[AccessSurface, Path], Awaitable[object]]] 
         },
     ),
     "memory_learning_health": lambda s, _p: s.memory_learning_health(_CTX),
+    "memory_distill": lambda s, _p: s.memory_distill(_CTX),
     "knowledge_ingest": lambda s, _p: s.knowledge_ingest(
         _CTX, doc_id="d1", citation="s1", text="hello", evidence_ref="CHG-013"
     ),
