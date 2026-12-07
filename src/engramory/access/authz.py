@@ -39,6 +39,7 @@ KNOWN_ACTIONS = frozenset(
         "memory_feedback",
         "memory_forget",
         "memory_supersede",
+        "memory_distill",
         "memory_ingest_event",
         "memory_learning_health",
         "memory_promote",

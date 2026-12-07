@@ -109,6 +109,12 @@ The **Knowledge core** and **Memory core** are two *bounded cores of one platfor
 - **Pooled PostgreSQL 18 Spine & Index Hygiene (`M1`):** `Repository` uses a lazy per-event-loop `psycopg_pool.AsyncConnectionPool` translating driver/pool errors to `StoreUnavailable`, backed by migration `0013` hot-path partial/composite indexes, dedicated `set_kb_blobs_updated_at()`, nullable `embedding_model`, and `fk_kb_sections_blob` (`ON DELETE SET NULL`).
 - **Immutability, Layer Boundaries & Portability (`M2`, `M4`, `M5`, `L4`):** Core entities enforce deep freezing (`MappingProxyType`/tuples), `core/poisoning_guard.py` sits in `core/` (with `access/poisoning_guard.py` compatibility shim), `cli.py` routes through unified `adapters_for_profile()` with clean loop teardown, Windows/CRLF/POSIX `.as_posix()` paths validate cleanly, and `Taskfile.yml` / CI enforce `>= 85%` coverage over live `pgvector/pgvector:pg18` and `neo4j:5.26-community`.
 
+### PLAN-027 Phase 3: L2 GraphRAG, Multi-Worker Leases & Async Telemetry (`CHG-016`)
+
+- **Scope-Isolated L2 GraphRAG (`G7`):** During `reflect()`, shared-scope (`project`/`domain`/`space`) L2 memories project `MEMORY` entities and `DERIVED_FROM`/`REFERENCES` edges (`chg_id`, `plan_id`, `doc_id`, `project:<id>`) with `stub: true` FK guards into PostgreSQL and optional `GraphPort.project_batch()`, while private `scope="agent"` memories stay excluded. `GraphPort`, PostgreSQL CTEs, and `Neo4jGraphAdapter` enforce `agent_id` ownership on `scope="agent"` traversals, keep `MEMORY` out of SDD `purge_stale_*` / `context_slice` / `blast_radius`, and expand `memory_search(expand_graph=True)` across provenance anchors.
+- **Multi-Worker Leases & Event Wake (`G4`, `G11`):** `reflect()` coordinates via Valkey `NX EX 120` lease (`eng:lock:reflect:<hash>`) with PostgreSQL `distillation_leases` fallback, `consolidate_memories()` guards concurrent runs with `pg_try_advisory_xact_lock`, `workers/runner.py` subscribes concurrently to `engramory.reflect.wake.>` (2s debounce) while wiring `GraphPort`, and `memory_distill` exposes a self-scoped 60s cooldown MCP/surface trigger.
+- **Async Read-Path Telemetry (`G12`):** `AccessSurface.memory_search()` mints in-process RFC 9562 UUIDv7 `retrieval_id`s through `RetrievalTelemetryBatcher`, batching idempotent `memory_retrievals` + `memory_usage_stats` flushes (`ON CONFLICT (id) DO NOTHING`, zero `UPDATE memories` row locks) and deterministically awaiting `flush_for_retrieval()` before `memory_feedback`.
+
 ---
 
 ## The portability matrix (the heart of this design)

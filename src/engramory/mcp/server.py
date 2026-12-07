@@ -238,6 +238,28 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "annotations": {"readOnlyHint": True},
     },
     {
+        "name": "memory_distill",
+        "description": (
+            "Trigger immediate self-scoped distillation (reflection + consolidation) for "
+            "the caller agent, protected by distributed lease and per-agent cooldown."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "brain_variant": {
+                    "type": "string",
+                    "description": "Optional brain variant override for distillation",
+                },
+                "consolidate_after": {
+                    "type": "boolean",
+                    "description": "Whether to run consolidation after reflection (default true)",
+                    "default": True,
+                },
+            },
+        },
+        "annotations": {"destructiveHint": False},
+    },
+    {
         "name": "memory_promote",
         "description": (
             "Governed promotion of a validated L2 memory up the ADR-07 scope ladder "
@@ -1308,6 +1330,19 @@ class McpServer:
                     **sup_kwargs,
                 )
                 return {"content": [{"type": "text", "text": json.dumps(sup_res, indent=2)}]}
+
+            elif name == "memory_distill":
+                bv_raw = arguments.get("brain_variant")
+                bv = str(bv_raw).strip() if bv_raw is not None and str(bv_raw).strip() else None
+                cons_after = arguments.get("consolidate_after", True)
+                if not isinstance(cons_after, bool):
+                    raise ValidationError("consolidate_after must be a boolean")
+                distill_res = await self._surface.memory_distill(
+                    call_ctx,
+                    brain_variant=bv,
+                    consolidate_after=cons_after,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(distill_res, indent=2)}]}
 
             elif name == "memory_ingest_event":
                 ev_payload = arguments.get("event")

@@ -1,0 +1,115 @@
+# SPEC-03 — Retrieval & Graph (C4-L3). Upstream: ADR-03.
+metadata:
+  schema_version: "1.0"
+  document_type: "spec-document"
+  layer: 6
+  total_sections: 8
+  deliverable_type: code
+  c4_level: { value: component }
+  id_standard: { format: "{doc_type}.{doc_id}.{section_id}.{hash}", hash_algorithm: SHA256, hash_length: 4 }
+  tags: [spec-document, layer-6-artifact, shared-architecture]
+
+id: SPEC-03
+doc_id: SPEC-03
+title: "Retrieval & Graph"
+
+document_control:
+  status: Approved
+  version: "1.3"
+  date_created: "2026-06-22T00:00:00"
+  last_updated: "2026-12-06T00:00:00"
+  author: "Engramory team"
+  component: "Repository + AccessSurface Retrieval & Graph"
+  tdd_ready_score: "95/100"
+
+component_overview:
+  description: |
+    Scoped retrieval of knowledge + distilled memory implemented across
+    `AccessSurface` (`memory_search`, `knowledge_search`, `graph_neighbors`,
+    `context_slice`, `blast_radius`) and `Repository` (`get_memories`,
+    `search_kb_sections`, `find_neighbors` / `find_ancestors` / `find_descendants`),
+    pairing indexable PostgreSQL 18 HNSW + `ts_lex` GIN ranking with optional
+    `GraphPort` (Neo4j) or PostgreSQL recursive CTE graph traversal and fail-closed
+    `StoreUnavailable` handling.
+  architecture_decision: "@adr: ADR-03"
+  diagram:
+    tags: ["@diagram: c4-l3", "@diagram: dfd-l3"]
+    mermaid: |
+      flowchart LR
+        AccessSurface --> Repository
+        AccessSurface --> VectorPort
+        AccessSurface --> GraphPort
+  language: "Python"
+  dependencies:
+    - { name: "GraphPort (SPEC-06)", version: "internal", purpose: "Relationship traversal" }
+
+interfaces:
+  exports:
+    - name: "memory_search"
+      type: "async function"
+      signature: "async def memory_search(ctx: ActorContext, query: str, *, scope: str = 'agent', tenant_id: str | None = None, domain_id: str | None = None, brain_variant: str | None = None, specialization: str | None = None, memory_types: Sequence[str] | None = None, k: int = 8, token_budget: int | None = 2000, expand_graph: bool = False, include_knowledge: bool = False, include_recent_l1: bool = True) -> list[MemoryHit]"
+      description: "Scoped hybrid memory retrieval backed by 3-tier fail-open Valkey cache (Tier 1 L1 working-memory ring with PG fallback, Tier 2 float32[1536] query embedding cache TTL 21600s, Tier 3 nonce-initialized epoch L2/L0 read cache TTL 120s) over `Repository.get_memories_scored`, optional `GraphPort` expansion, and optional L0 knowledge fusion."
+      errors: ["StoreUnavailable: fail closed", "ValidationError", "AuthzError"]
+    - name: "graph_neighbors"
+      type: "async function"
+      signature: "async def graph_neighbors(ctx: ActorContext, *, id: str, rel: str | None = None, depth: int = 1, scope: str = 'project', domain_id: str | None = None) -> Sequence[Mapping[str, Any]]"
+      description: "Bounded scope/tenant/domain-filtered relationship traversal via GraphPort with PostgreSQL recursive CTE fallback."
+      errors: ["AuthzError", "StoreUnavailable"]
+      note: "Graph traversal rides on @bdd: BDD.01.03.a100 with project/domain/scope predicates on every hop."
+    - name: "knowledge_search"
+      type: "async function"
+      signature: "async def knowledge_search(ctx: ActorContext, query: str, *, domain_id: str | None = None, query_vec: Sequence[float] | None = None, scope: str | None = None, modality: str | None = None, expand_graph: bool = False, graph_depth: int = 1, limit: int = 5) -> list[KBSection]"
+      description: "3-leg hybrid RRF (rrf_k=60) knowledge search bounded to MAX_K=100 (pgvector HNSW + ts_lex GIN BM25 + optional Neo4j/PG CTE GraphRAG neighborhood expansion across DOCUMENT, SECTION, MEDIA_BLOB, CONCEPT, and SDD nodes)."
+      errors: ["AuthzError", "StoreUnavailable"]
+
+data_models:
+  models:
+    - name: "MemoryHit"
+      type: "dataclass"
+      fields:
+        - { name: "memory_id", type: "MemoryId", required: true, description: "Result id" }
+        - { name: "summary", type: "str", required: true, description: "Distilled text" }
+        - { name: "score", type: "float", required: true, description: "Ranked retrieval relevance score" }
+        - { name: "provenance", type: "Mapping[str, Any]", required: true, description: "Deeply frozen source trace" }
+        - { name: "retrieval_id", type: "RetrievalId", required: true, description: "memory_retrievals row id (migration 0003) — pass to memory_feedback" }
+        - { name: "token_count", type: "int", required: true, description: "summary token count, for budget accounting" }
+        - { name: "memory_type", type: "str", required: false, description: "semantic|episodic|procedural (default: episodic)" }
+        - { name: "relevance_score", type: "float", required: false, description: "Composite retrieval relevance score (default: 0.0)" }
+        - { name: "confidence", type: "float", required: false, description: "Stored confidence score in [0, 1] (default: 0.5)" }
+
+behavior:
+  validation_rules:
+    - { rule: "Results restricted to caller scope; quarantined memories excluded by default unless internal ops inspect include_quarantined=True", source: "@ears: EARS.01.03.a100" }
+  state_transitions:
+    - { from: "Query", to: "Ranked results", trigger: "HNSW + lexical/RRF fusion", source: "@bdd: BDD.01.03.a100" }
+  error_handling:
+    - { condition: "Canonical store unavailable", response: "Fail closed (no stale/unscoped data); retryable error within 500 ms", source: "@bdd: BDD.01.03.b800" }
+    - { condition: "Out-of-scope target", response: "Deny, return no data, audit", source: "@bdd: BDD.01.03.e500" }
+
+implementation_notes:
+  constraints: ["Retrieval p95 within @threshold:PRD.01.perf.retrieval_p95", "Graph optional behind GraphPort"]
+  patterns:
+    - "L2 memories ranking (`Repository.get_memories` / `get_memories_scored`): indexable two-leg HNSW vector (`ORDER BY embedding <=> qv LIMIT pool`) and `memories.ts_lex` / escaped `ILIKE` candidate CTEs fused with weighted `vector_sim + lexical_rank + 0.15*confidence + source_trust_prior + type_differentiated_recency_decay` (`episodic` 14d half-life scale vs `semantic`/`procedural` 365d durable protection) and `valid_from DESC` tie-break"
+    - "L0 knowledge ranking (`Repository.search_kb_sections`): 3-leg hybrid RRF (`rrf_k = 60`) combining pgvector HNSW leg (`kb_sections` direct `ORDER BY embedding <=> qv`), `ts_lex` GIN + escaped `ILIKE` leg, and optional GraphPort/CTE hop expansion"
+    - "Default filter: status = 'active' AND valid_to IS NULL (partial index idx_memories_tenant_live, migration 0003); include_quarantined=False by default"
+    - "Every returned `memory_search` hit writes a `memory_retrievals` row and carries its `retrieval_id` (while `agent_brain_compare` skips retrieval logging); `token_budget` (default @threshold:PRD.01.perf.context_token_budget ) filters by cumulative summary tokens (`continue` past oversized hits)"
+  performance_considerations: ["Cap graph hops and knowledge_search limit (MAX_K=100); pooled connections + HNSW candidate CTEs"]
+
+tdd_contracts:
+  tdd_document: "@tdd: TDD-03"
+  test_files:
+    - { path: "tests/e2e/test_retrieval.py", covers: "BDD.01.03.a100 scoped retrieval fusion & budget behavior" }
+    - { path: "tests/test_multimodal_extraction_and_graphrag.py", covers: "3-leg RRF search_kb_sections + GraphRAG expansion" }
+    - { path: "tests/integration/test_graph_integration.py", covers: "PostgreSQL recursive CTE + Neo4j graph traversal" }
+    - { path: "tests/security/test_wave_p1_integrity_runtime.py", covers: "H12 ts_lex / domain_id / budget skip regression" }
+
+traceability:
+  tags: ["@spec: SPEC-03"]
+  upstream:
+    adr_references: ["@adr: ADR.03.03.a100"]
+    bdd_references: ["@bdd: BDD.01.03.a100", "@bdd: BDD.01.03.b800", "@bdd: BDD.01.03.e500"]
+    ears_references: ["@ears: EARS.01.03.a100", "@ears: EARS.01.03.c900", "@ears: EARS.01.03.f600"]
+  downstream:
+    - { type: TDD, layer: 7, description: "Retrieval/graph tests" }
+    - { type: IPLAN, layer: 8, description: "Retrieval service implementation" }
+  health_score: { tdd_ready: "[Pending]%", target_score: ">=90/100" }

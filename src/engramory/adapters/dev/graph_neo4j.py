@@ -61,12 +61,14 @@ def _scope_cypher_params(
     project_id: str | None,
     domain_id: str | None,
     allowed_scopes: Sequence[str] | None,
+    agent_id: str | None = None,
 ) -> dict[str, Any]:
     granted = set(allowed_scopes) if allowed_scopes is not None else set()
     return {
         "tenant_id": tenant_id,
         "project_id": project_id,
         "domain_id": domain_id,
+        "agent_id": agent_id,
         "has_scope_filter": allowed_scopes is not None,
         "inc_domain": ("domain" in granted or "space" in granted)
         if allowed_scopes is not None
@@ -83,7 +85,9 @@ def _cypher_node_scope_clause(var: str) -> str:
         f"OR (({var}:MEDIA_BLOB OR {var}:CONCEPT) AND {var}.scope = 'shared') "
         f"OR ($inc_domain AND $domain_id IS NOT NULL AND {var}.domain_id = $domain_id "
         f"    AND (coalesce({var}.scope, '') = 'domain' OR {var}.project_id IS NULL)) "
-        f"OR ($project_id IS NOT NULL AND {var}.project_id = $project_id)))"
+        f"OR ($project_id IS NOT NULL AND {var}.project_id = $project_id)) "
+        f"AND (coalesce({var}.scope, '') <> 'agent' "
+        f"     OR ($agent_id IS NOT NULL AND {var}.agent_id = $agent_id)))"
     )
 
 
@@ -259,6 +263,7 @@ class Neo4jGraphAdapter:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
     ) -> Sequence[Mapping[str, Any]]:
         """Return nodes reachable from `id` within `depth` hops (bounded traversal)."""
         safe_depth = max(1, min(depth, 5))
@@ -298,6 +303,7 @@ class Neo4jGraphAdapter:
                 project_id=project_id,
                 domain_id=domain_id,
                 allowed_scopes=allowed_scopes,
+                agent_id=agent_id,
             ),
         }
         async with self._driver.session() as session:
@@ -322,6 +328,8 @@ class Neo4jGraphAdapter:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
+        exclude_memory: bool = True,
     ) -> Sequence[Mapping[str, Any]]:
         """Return upstream ancestor nodes reachable from `id` (directed out-edges)."""
         safe_depth = max(1, min(depth, 10))
@@ -346,8 +354,9 @@ class Neo4jGraphAdapter:
           AND {start_clause}
         MATCH p = (n)-[{rel_pattern}]->(m:Entity)
         WHERE m <> n
+          AND (NOT $exclude_memory OR NOT m:MEMORY)
           AND {end_clause}
-          AND ALL(x IN nodes(p) WHERE {hop_clause})
+          AND ALL(x IN nodes(p) WHERE (NOT $exclude_memory OR NOT x:MEMORY) AND {hop_clause})
           AND ALL(r IN relationships(p) WHERE {edge_clause})
         RETURN DISTINCT m.id AS id, labels(m) AS labels, properties(m) AS properties
         """
@@ -356,11 +365,13 @@ class Neo4jGraphAdapter:
             "prefixed_uid": prefixed_uid,
             "id": id,
             "prefixed_id": prefixed_id,
+            "exclude_memory": exclude_memory,
             **_scope_cypher_params(
                 tenant_id=tenant_id,
                 project_id=project_id,
                 domain_id=domain_id,
                 allowed_scopes=allowed_scopes,
+                agent_id=agent_id,
             ),
         }
         async with self._driver.session() as session:
@@ -385,6 +396,8 @@ class Neo4jGraphAdapter:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
+        exclude_memory: bool = True,
     ) -> Sequence[Mapping[str, Any]]:
         """Return downstream descendant nodes reachable from `id` (directed in-edges)."""
         safe_depth = max(1, min(depth, 10))
@@ -409,8 +422,9 @@ class Neo4jGraphAdapter:
           AND {start_clause}
         MATCH p = (m:Entity)-[{rel_pattern}]->(n)
         WHERE m <> n
+          AND (NOT $exclude_memory OR NOT m:MEMORY)
           AND {end_clause}
-          AND ALL(x IN nodes(p) WHERE {hop_clause})
+          AND ALL(x IN nodes(p) WHERE (NOT $exclude_memory OR NOT x:MEMORY) AND {hop_clause})
           AND ALL(r IN relationships(p) WHERE {edge_clause})
         RETURN DISTINCT m.id AS id, labels(m) AS labels, properties(m) AS properties
         """
@@ -419,11 +433,13 @@ class Neo4jGraphAdapter:
             "prefixed_uid": prefixed_uid,
             "id": id,
             "prefixed_id": prefixed_id,
+            "exclude_memory": exclude_memory,
             **_scope_cypher_params(
                 tenant_id=tenant_id,
                 project_id=project_id,
                 domain_id=domain_id,
                 allowed_scopes=allowed_scopes,
+                agent_id=agent_id,
             ),
         }
         async with self._driver.session() as session:
@@ -510,6 +526,7 @@ class Neo4jGraphAdapter:
         ]
         if exclude_kb_labels:
             where_clauses.insert(1, "NOT (n:DOCUMENT OR n:SECTION OR n:MEDIA_BLOB OR n:CONCEPT)")
+            where_clauses.insert(2, "NOT n:MEMORY")
         params: dict[str, Any] = {"tenant_id": tenant_id, "active_uids": active_uids}
         if project_id:
             where_clauses.append("n.project_id = $project_id")

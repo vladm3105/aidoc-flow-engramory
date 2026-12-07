@@ -26,10 +26,13 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
+import os
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,11 +47,13 @@ from engramory.access.authz import (
     authorize,
 )
 from engramory.core.memory_cache import (
+    DISTILL_COOLDOWN_SECONDS,
     EMBED_TTL_SECONDS,
     EMBEDDING_DIMS,
     PROFILE_TTL_SECONDS,
     SEARCH_TTL_SECONDS,
     bump_epoch,
+    check_distill_cooldown,
     deserialize_kb_sections,
     deserialize_kept_rows,
     deserialize_profile,
@@ -88,6 +93,7 @@ from engramory.core.poisoning_guard import (
     sanitize_portable_value,
 )
 from engramory.core.repository import Repository, StoreUnavailable, normalize_memory_types
+from engramory.core.telemetry_batcher import RetrievalTelemetryBatcher
 from engramory.ports import CachePort, EventsPort, GraphPort, LLMPort, StoragePort
 
 logger = logging.getLogger(__name__)
@@ -278,6 +284,44 @@ def _extract_layer_prefix(node: Mapping[str, Any]) -> str:
     return "UNKNOWN"
 
 
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable ``fn`` accepts keyword argument ``kwarg``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kwarg in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _is_memory_graph_node(node: Mapping[str, Any]) -> bool:
+    """Return True if a graph node represents a `MEMORY` entity."""
+    if str(node.get("entity_type") or "").upper() == "MEMORY":
+        return True
+    labels = node.get("labels")
+    if isinstance(labels, (list, tuple, set, frozenset)) and any(
+        str(lbl).upper() == "MEMORY" for lbl in labels
+    ):
+        return True
+    props = node.get("properties")
+    return isinstance(props, Mapping) and str(props.get("entity_type") or "").upper() == "MEMORY"
+
+
+def _extract_provenance_anchor_ids(prov: Mapping[str, Any]) -> list[str]:
+    """Return deduplicated provenance anchor entity IDs for L2 GraphRAG expansion."""
+    anchors: list[str] = []
+    origin = prov.get("origin")
+    if isinstance(origin, Mapping):
+        for key in ("plan_id", "chg_id", "doc_id"):
+            val = str(origin.get(key) or "").strip()
+            if val:
+                anchors.append(val)
+    if doc_id := str(prov.get("doc_id") or "").strip():
+        anchors.append(doc_id)
+    return list(dict.fromkeys(anchors))
+
+
 class AccessSurface:
     """Authorized, scoped, audited read/write interface for all agents."""
 
@@ -290,6 +334,8 @@ class AccessSurface:
         storage: StoragePort | None = None,
         cache: CachePort | None = None,
         events: EventsPort | None = None,
+        vector: Any = None,
+        telemetry_batcher: RetrievalTelemetryBatcher | None = None,
     ) -> None:
         self._repo = repository
         self._graph = graph
@@ -297,6 +343,23 @@ class AccessSurface:
         self._storage = storage
         self._cache = cache
         self._events = events
+        self._vector = vector
+        has_flush_batch = (
+            isinstance(repository, Repository)
+            or "flush_retrieval_batch" in type(repository).__dict__
+            or "flush_retrieval_batch" in getattr(repository, "__dict__", {})
+        )
+        self._telemetry_batcher: RetrievalTelemetryBatcher | None = (
+            telemetry_batcher
+            if telemetry_batcher is not None
+            else (RetrievalTelemetryBatcher(repository) if has_flush_batch else None)
+        )
+        self._distill_cooldowns: dict[tuple[str, str], float] = {}
+
+    async def _close_telemetry(self) -> None:
+        """Flush any buffered async retrieval telemetry cleanly."""
+        if self._telemetry_batcher is not None:
+            await self._telemetry_batcher.aclose()
 
     async def _embed_query_cached(self, query: str) -> Sequence[float] | None:
         if self._llm is None or not query or not query.strip():
@@ -402,33 +465,40 @@ class AccessSurface:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
     ) -> Sequence[Mapping[str, Any]]:
         """Query Neo4j primary graph adapter and fall back to PostgreSQL recursive CTE."""
         hits: Sequence[Mapping[str, Any]] = []
         if self._graph is not None:
             try:
-                hits = await self._graph.neighbors(
-                    id=id,
-                    rel=rel,
-                    depth=depth,
-                    tenant_id=tenant_id,
-                    project_id=project_id,
-                    domain_id=domain_id,
-                    allowed_scopes=allowed_scopes,
-                )
+                g_kwargs: dict[str, Any] = {
+                    "id": id,
+                    "rel": rel,
+                    "depth": depth,
+                    "tenant_id": tenant_id,
+                    "project_id": project_id,
+                    "domain_id": domain_id,
+                    "allowed_scopes": allowed_scopes,
+                }
+                if _accepts_kwarg(self._graph.neighbors, "agent_id"):
+                    g_kwargs["agent_id"] = agent_id
+                hits = await self._graph.neighbors(**g_kwargs)
             except Exception as exc:
                 logger.debug("Graph adapter neighbors query failed for %s: %s", id, exc)
         if not hits and hasattr(self._repo, "find_neighbors"):
             try:
-                hits = await self._repo.find_neighbors(
-                    id=id,
-                    tenant_id=tenant_id,
-                    rel=rel,
-                    depth=depth,
-                    project_id=project_id,
-                    domain_id=domain_id,
-                    allowed_scopes=allowed_scopes,
-                )
+                r_kwargs: dict[str, Any] = {
+                    "id": id,
+                    "tenant_id": tenant_id,
+                    "rel": rel,
+                    "depth": depth,
+                    "project_id": project_id,
+                    "domain_id": domain_id,
+                    "allowed_scopes": allowed_scopes,
+                }
+                if _accepts_kwarg(self._repo.find_neighbors, "agent_id"):
+                    r_kwargs["agent_id"] = agent_id
+                hits = await self._repo.find_neighbors(**r_kwargs)
             except StoreUnavailable:
                 raise
             except Exception as exc:
@@ -580,16 +650,23 @@ class AccessSurface:
                     raise RuntimeError("hydrated memory missing id")
                 prov = thaw_mapping(memory.provenance)
                 if expand_graph:
-                    neighbors = await self._expand_neighbors_with_fallback(
-                        id=memory.id,
-                        tenant_id=target.tenant_id,
-                        depth=1,
-                        project_id=ctx.project_id,
-                        domain_id=eff_domain_id,
-                        allowed_scopes=levels,
-                    )
-                    if neighbors:
-                        prov["related_entities"] = [n.get("id") for n in neighbors]
+                    related_ids: list[str] = []
+                    for anchor_id in (memory.id, *_extract_provenance_anchor_ids(prov)):
+                        neighbors = await self._expand_neighbors_with_fallback(
+                            id=anchor_id,
+                            tenant_id=target.tenant_id,
+                            depth=1,
+                            project_id=ctx.project_id,
+                            domain_id=eff_domain_id,
+                            allowed_scopes=levels,
+                            agent_id=ctx.agent_id,
+                        )
+                        for n in neighbors:
+                            nid = n.get("id")
+                            if nid is not None and str(nid) not in related_ids:
+                                related_ids.append(str(nid))
+                    if related_ids:
+                        prov["related_entities"] = related_ids
                 rel_val = float(relevance)
                 kept.append(
                     (
@@ -611,12 +688,20 @@ class AccessSurface:
                 )
         elif budget is not None:
             budget = max(0, budget - sum(int(row[4]) for row in kept))
-        retrieval_ids = await self._repo.log_retrievals(
-            memory_ids=[m[0] for m in kept],
-            tenant_id=target.tenant_id,
-            agent_id=ctx.agent_id,
-            project_id=ctx.project_id,
-        )
+        if self._telemetry_batcher is not None:
+            retrieval_ids = self._telemetry_batcher.enqueue(
+                memory_ids=[m[0] for m in kept],
+                tenant_id=target.tenant_id,
+                agent_id=ctx.agent_id,
+                project_id=ctx.project_id,
+            )
+        else:
+            retrieval_ids = await self._repo.log_retrievals(
+                memory_ids=[m[0] for m in kept],
+                tenant_id=target.tenant_id,
+                agent_id=ctx.agent_id,
+                project_id=ctx.project_id,
+            )
         hits = [
             MemoryHit(
                 memory_id=memory_id,
@@ -763,6 +848,7 @@ class AccessSurface:
             project_id=eff_project_id,
             domain_id=eff_domain_id,
             allowed_scopes=sorted(ctx.scopes),
+            agent_id=ctx.agent_id,
         )
 
     async def context_slice(
@@ -785,25 +871,36 @@ class AccessSurface:
         hits: Sequence[Mapping[str, Any]] = []
         if self._graph is not None:
             try:
-                hits = await self._graph.ancestors(
-                    id=task_id,
-                    depth=depth,
-                    tenant_id=ctx.tenant_id,
-                    project_id=eff_project_id,
-                    domain_id=eff_domain_id,
-                    allowed_scopes=allowed,
-                )
+                anc_kwargs: dict[str, Any] = {
+                    "id": task_id,
+                    "depth": depth,
+                    "tenant_id": ctx.tenant_id,
+                    "project_id": eff_project_id,
+                    "domain_id": eff_domain_id,
+                    "allowed_scopes": allowed,
+                }
+                if _accepts_kwarg(self._graph.ancestors, "agent_id"):
+                    anc_kwargs["agent_id"] = ctx.agent_id
+                if _accepts_kwarg(self._graph.ancestors, "exclude_memory"):
+                    anc_kwargs["exclude_memory"] = True
+                hits = await self._graph.ancestors(**anc_kwargs)
             except Exception:
                 logger.debug("Graph adapter ancestors query failed, falling back to PostgreSQL CTE")
         if not hits:
-            hits = await self._repo.find_ancestors(
-                id=task_id,
-                tenant_id=ctx.tenant_id,
-                depth=depth,
-                project_id=eff_project_id,
-                domain_id=eff_domain_id,
-                allowed_scopes=allowed,
-            )
+            r_anc_kwargs: dict[str, Any] = {
+                "id": task_id,
+                "tenant_id": ctx.tenant_id,
+                "depth": depth,
+                "project_id": eff_project_id,
+                "domain_id": eff_domain_id,
+                "allowed_scopes": allowed,
+            }
+            if _accepts_kwarg(self._repo.find_ancestors, "agent_id"):
+                r_anc_kwargs["agent_id"] = ctx.agent_id
+            if _accepts_kwarg(self._repo.find_ancestors, "exclude_memory"):
+                r_anc_kwargs["exclude_memory"] = True
+            hits = await self._repo.find_ancestors(**r_anc_kwargs)
+        hits = [h for h in hits if not _is_memory_graph_node(h)]
 
         # 1. Filter by requested layers if specified
         if layers:
@@ -850,28 +947,46 @@ class AccessSurface:
         allowed = sorted(ctx.scopes)
         if self._graph is not None:
             try:
-                hits = await self._graph.descendants(
-                    id=doc_id,
-                    depth=depth,
-                    tenant_id=ctx.tenant_id,
-                    project_id=eff_project_id,
-                    domain_id=eff_domain_id,
-                    allowed_scopes=allowed,
-                )
+                desc_kwargs: dict[str, Any] = {
+                    "id": doc_id,
+                    "depth": depth,
+                    "tenant_id": ctx.tenant_id,
+                    "project_id": eff_project_id,
+                    "domain_id": eff_domain_id,
+                    "allowed_scopes": allowed,
+                }
+                if _accepts_kwarg(self._graph.descendants, "agent_id"):
+                    desc_kwargs["agent_id"] = ctx.agent_id
+                if _accepts_kwarg(self._graph.descendants, "exclude_memory"):
+                    desc_kwargs["exclude_memory"] = True
+                hits = [
+                    h
+                    for h in await self._graph.descendants(**desc_kwargs)
+                    if not _is_memory_graph_node(h)
+                ]
                 if hits:
                     return hits
             except Exception:
                 logger.debug(
                     "Graph adapter descendants query failed, falling back to PostgreSQL CTE"
                 )
-        return await self._repo.find_descendants(
-            id=doc_id,
-            tenant_id=ctx.tenant_id,
-            depth=depth,
-            project_id=eff_project_id,
-            domain_id=eff_domain_id,
-            allowed_scopes=allowed,
-        )
+        r_desc_kwargs: dict[str, Any] = {
+            "id": doc_id,
+            "tenant_id": ctx.tenant_id,
+            "depth": depth,
+            "project_id": eff_project_id,
+            "domain_id": eff_domain_id,
+            "allowed_scopes": allowed,
+        }
+        if _accepts_kwarg(self._repo.find_descendants, "agent_id"):
+            r_desc_kwargs["agent_id"] = ctx.agent_id
+        if _accepts_kwarg(self._repo.find_descendants, "exclude_memory"):
+            r_desc_kwargs["exclude_memory"] = True
+        return [
+            h
+            for h in await self._repo.find_descendants(**r_desc_kwargs)
+            if not _is_memory_graph_node(h)
+        ]
 
     async def memory_recent_episodes(
         self,
@@ -1016,6 +1131,8 @@ class AccessSurface:
             raise ValidationError(
                 "memory_feedback requires an L2 memory retrieval_id, not an L1 episode hit"
             )
+        if self._telemetry_batcher is not None:
+            await self._telemetry_batcher.flush_for_retrieval(retrieval_id)
         try:
             await self._repo.record_feedback(
                 retrieval_id,
@@ -1028,6 +1145,78 @@ class AccessSurface:
             await self.audit_denial(ctx, "memory_feedback", f"out_of_scope: {exc}")
             raise AuthzError(f"memory_feedback: {exc}") from exc
         await bump_epoch(self._cache, ctx.tenant_id)
+
+    async def memory_distill(
+        self,
+        ctx: ActorContext,
+        *,
+        brain_variant: str | None = None,
+        consolidate_after: bool = True,
+    ) -> dict[str, Any]:
+        """Trigger self-scoped immediate reflection + consolidation for the caller agent (G4)."""
+        from engramory.workers.distillation import consolidate, reflect
+
+        target = TargetScope(tenant_id=ctx.tenant_id, scope="agent")
+        await self._decide(ctx, "memory_distill", target)
+
+        cooldown_sec = max(
+            0, int(os.getenv("ENGRAMORY_DISTILL_COOLDOWN_SEC", str(DISTILL_COOLDOWN_SECONDS)))
+        )
+        allowed = await check_distill_cooldown(
+            self._cache,
+            tenant_id=ctx.tenant_id,
+            agent_id=ctx.agent_id,
+            cooldown_seconds=cooldown_sec,
+        )
+        if allowed is None and cooldown_sec > 0:
+            cd_key = (ctx.tenant_id, ctx.agent_id)
+            now_mono = time.monotonic()
+            prev = self._distill_cooldowns.get(cd_key)
+            if prev is not None and (now_mono - prev) < cooldown_sec:
+                allowed = False
+            else:
+                self._distill_cooldowns[cd_key] = now_mono
+                allowed = True
+        if allowed is False:
+            return {
+                "created": 0,
+                "merged": 0,
+                "expired": 0,
+                "tenant_id": ctx.tenant_id,
+                "agent_id": ctx.agent_id,
+                "rate_limited": True,
+            }
+
+        created = await reflect(
+            self._repo,
+            tenant_id=ctx.tenant_id,
+            agent_id=ctx.agent_id,
+            llm=self._llm,
+            vector=self._vector,
+            cache=self._cache,
+            graph=self._graph,
+            brain_variant=brain_variant,
+        )
+        merged = 0
+        expired = 0
+        if consolidate_after:
+            cstats = await consolidate(
+                self._repo,
+                tenant_id=ctx.tenant_id,
+                agent_id=ctx.agent_id,
+                scope="agent",
+                cache=self._cache,
+            )
+            merged = cstats.merged
+            expired = cstats.expired
+        return {
+            "created": created,
+            "merged": merged,
+            "expired": expired,
+            "tenant_id": ctx.tenant_id,
+            "agent_id": ctx.agent_id,
+            "rate_limited": False,
+        }
 
     async def memory_forget(
         self,

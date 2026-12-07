@@ -11,15 +11,31 @@ import json
 import logging
 import os
 import re
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from engramory.core.memory_cache import bump_epoch, purge_agent_l1
-from engramory.core.models import MEMORY_TYPES, AgentProfile, Episode, Memory, thaw_mapping
+from engramory.core.memory_cache import (
+    REFLECT_LEASE_TTL_SECONDS,
+    acquire_reflect_lease,
+    bump_epoch,
+    purge_agent_l1,
+    release_reflect_lease,
+)
+from engramory.core.models import (
+    MEMORY_TYPES,
+    AgentProfile,
+    Episode,
+    GraphEntity,
+    GraphRelation,
+    Memory,
+    thaw_mapping,
+)
 from engramory.core.poisoning_guard import MemoryPoisoningError, inspect_memory_write
 from engramory.core.repository import Repository
-from engramory.ports import CachePort, LLMPort, VectorPort
+from engramory.ports import CachePort, GraphPort, LLMPort, VectorPort
+from engramory.workers.graph_projection import project_batch
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +247,100 @@ async def consolidate(
     )
 
 
+async def _project_memory_to_graph(
+    repo: Repository,
+    *,
+    memory: Memory,
+    memory_id: str,
+) -> tuple[list[GraphEntity], list[GraphRelation]]:
+    """Project a shared L2 memory row into canonical GraphEntity/GraphRelation tables (G7)."""
+    if memory.scope not in ("project", "domain", "space"):
+        return [], []
+    if not hasattr(repo, "upsert_graph_entity") or not hasattr(repo, "upsert_graph_relation"):
+        return [], []
+
+    eff_domain_id = memory.domain_id or "default"
+    mem_props: dict[str, Any] = {
+        "scope": memory.scope,
+        "memory_type": memory.type,
+        "agent_id": memory.agent_id,
+    }
+    if memory.project_id:
+        mem_props["project_id"] = memory.project_id
+    if memory.domain_id:
+        mem_props["domain_id"] = memory.domain_id
+
+    mem_name = (memory.summary or memory.content_raw or memory_id).strip()[:120] or memory_id
+    mem_entity = GraphEntity(
+        id=memory_id,
+        entity_type="MEMORY",
+        name=mem_name,
+        tenant_id=memory.tenant_id,
+        domain_id=eff_domain_id,
+        properties=mem_props,
+    )
+    await repo.upsert_graph_entity(mem_entity)
+    entities: list[GraphEntity] = [mem_entity]
+    relations: list[GraphRelation] = []
+
+    prov = thaw_mapping(memory.provenance)
+    origin_raw = prov.get("origin")
+    origin: Mapping[str, Any] = origin_raw if isinstance(origin_raw, Mapping) else {}
+    anchors: list[tuple[str, str, str]] = []
+    if chg_id := str(origin.get("chg_id") or "").strip():
+        anchors.append((chg_id, "CHG", "DERIVED_FROM"))
+    if plan_id := str(origin.get("plan_id") or "").strip():
+        anchors.append((plan_id, "PLAN", "REFERENCES"))
+    if doc_id := str(origin.get("doc_id") or prov.get("doc_id") or "").strip():
+        anchors.append((doc_id, "DOCUMENT", "DERIVED_FROM"))
+    if memory.project_id:
+        anchors.append((f"project:{memory.project_id}", "PROJECT", "REFERENCES"))
+
+    seen_targets: set[tuple[str, str]] = set()
+    rel_props: dict[str, Any] = {"scope": memory.scope}
+    if memory.project_id:
+        rel_props["project_id"] = memory.project_id
+    if memory.domain_id:
+        rel_props["domain_id"] = memory.domain_id
+
+    get_entity = getattr(repo, "get_graph_entity", None)
+    for target_id, target_type, rel_type in anchors:
+        if (target_id, rel_type) in seen_targets:
+            continue
+        seen_targets.add((target_id, rel_type))
+        existing = (
+            await get_entity(target_id, tenant_id=memory.tenant_id)
+            if callable(get_entity)
+            else None
+        )
+        if existing is None:
+            stub_props: dict[str, Any] = {"scope": memory.scope, "stub": True}
+            if memory.project_id:
+                stub_props["project_id"] = memory.project_id
+            if memory.domain_id:
+                stub_props["domain_id"] = memory.domain_id
+            stub_entity = GraphEntity(
+                id=target_id,
+                entity_type=target_type,
+                name=target_id,
+                tenant_id=memory.tenant_id,
+                domain_id=eff_domain_id,
+                properties=stub_props,
+            )
+            await repo.upsert_graph_entity(stub_entity)
+            entities.append(stub_entity)
+        rel = GraphRelation(
+            src_id=memory_id,
+            dst_id=target_id,
+            rel_type=rel_type,
+            tenant_id=memory.tenant_id,
+            properties=rel_props,
+        )
+        await repo.upsert_graph_relation(rel)
+        relations.append(rel)
+    return entities, relations
+
+
 async def reflect(
     repo: Repository,
     *,
@@ -239,10 +349,14 @@ async def reflect(
     llm: LLMPort | None = None,
     vector: VectorPort | None = None,
     cache: CachePort | None = None,
+    graph: GraphPort | None = None,
     batch_size: int = 32,
     brain_variant: str | None = None,
     distiller_model: str | None = None,
     rag_params: Mapping[str, Any] | None = None,
+    owner_id: str | None = None,
+    lease_ttl_seconds: int = REFLECT_LEASE_TTL_SECONDS,
+    use_lease: bool = True,
 ) -> int:
     """Project not-yet-projected episodes into agent-scoped Memory rows.
 
@@ -252,6 +366,79 @@ async def reflect(
     + ``provenance['brain_variant']``; an episode already carrying a projection for
     ``brain_variant`` is skipped. Returns the number of memories created.
     """
+    eff_owner = owner_id or f"worker:{uuid.uuid4().hex}"
+    held_cache_lease = False
+    held_db_lease = False
+    if use_lease:
+        cache_res = await acquire_reflect_lease(
+            cache,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            owner_id=eff_owner,
+            ttl_seconds=lease_ttl_seconds,
+        )
+        if cache_res is False:
+            return 0
+        if cache_res is True:
+            held_cache_lease = True
+        elif hasattr(repo, "acquire_distillation_lease"):
+            acquired_db = await repo.acquire_distillation_lease(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                owner_id=eff_owner,
+                ttl_seconds=lease_ttl_seconds,
+            )
+            if not acquired_db:
+                return 0
+            held_db_lease = True
+
+    try:
+        return await _reflect_locked(
+            repo,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            llm=llm,
+            vector=vector,
+            cache=cache,
+            graph=graph,
+            batch_size=batch_size,
+            brain_variant=brain_variant,
+            distiller_model=distiller_model,
+            rag_params=rag_params,
+        )
+    finally:
+        if held_cache_lease:
+            await release_reflect_lease(
+                cache,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                owner_id=eff_owner,
+            )
+        if held_db_lease and hasattr(repo, "release_distillation_lease"):
+            try:
+                await repo.release_distillation_lease(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    owner_id=eff_owner,
+                )
+            except Exception as rel_exc:  # noqa: BLE001  # reason: lease expires automatically on TTL
+                logger.debug("DB distillation lease release ignored: %s", rel_exc)
+
+
+async def _reflect_locked(
+    repo: Repository,
+    *,
+    tenant_id: str,
+    agent_id: str,
+    llm: LLMPort | None = None,
+    vector: VectorPort | None = None,
+    cache: CachePort | None = None,
+    graph: GraphPort | None = None,
+    batch_size: int = 32,
+    brain_variant: str | None = None,
+    distiller_model: str | None = None,
+    rag_params: Mapping[str, Any] | None = None,
+) -> int:
     profile = (
         await repo.get_agent_profile(agent_id, tenant_id=tenant_id)
         if hasattr(repo, "get_agent_profile")
@@ -293,6 +480,8 @@ async def reflect(
         return 0
 
     created = 0
+    batch_entities: list[GraphEntity] = []
+    batch_relations: list[GraphRelation] = []
     # Process episodes in batches
     for i in range(0, len(episodes), batch_size):
         batch = episodes[i : i + batch_size]
@@ -417,7 +606,28 @@ async def reflect(
                     metadata={"tenant_id": episode.tenant_id},
                 )
 
+            try:
+                ents, rels = await _project_memory_to_graph(
+                    repo,
+                    memory=memory,
+                    memory_id=memory_id,
+                )
+                batch_entities.extend(ents)
+                batch_relations.extend(rels)
+            except Exception as graph_exc:  # noqa: BLE001  # reason: graph projection failure must not block memory distillation
+                logger.warning(
+                    "L2 memory graph projection skipped for %s: %s",
+                    memory_id,
+                    graph_exc,
+                )
+
             created += 1
+
+    if graph is not None and (batch_entities or batch_relations):
+        try:
+            await project_batch(graph, entities=batch_entities, relations=batch_relations)
+        except Exception as graph_exc:  # noqa: BLE001  # reason: graph projection failure must degrade cleanly
+            logger.warning("Incremental GraphPort batch projection skipped: %s", graph_exc)
 
     if created > 0 and cache is not None:
         await bump_epoch(cache, tenant_id)

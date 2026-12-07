@@ -40,6 +40,8 @@ L1_TTL_SECONDS = 7200
 EPOCH_TTL_SECONDS = 86400
 SEARCH_TTL_SECONDS = 120
 PROFILE_TTL_SECONDS = 300
+REFLECT_LEASE_TTL_SECONDS = 120
+DISTILL_COOLDOWN_SECONDS = 60
 
 _NATS_TOKEN_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -557,4 +559,83 @@ def deserialize_profile(raw: bytes | None) -> AgentProfile | None:
             standing_preferences=data.get("standing_preferences") or {},
         )
     except Exception:  # noqa: BLE001  # reason: malformed cached profile degrades to cache miss
+        return None
+
+
+def reflect_lock_key(tenant_id: str, agent_id: str) -> str:
+    return f"eng:lock:reflect:{_hash_parts('reflect_lock', tenant_id, agent_id)}"
+
+
+def distill_cooldown_key(tenant_id: str, agent_id: str) -> str:
+    return f"eng:cd:distill:{_hash_parts('distill_cd', tenant_id, agent_id)}"
+
+
+async def acquire_reflect_lease(
+    cache: CachePort | None,
+    *,
+    tenant_id: str,
+    agent_id: str,
+    owner_id: str,
+    ttl_seconds: int = REFLECT_LEASE_TTL_SECONDS,
+) -> bool | None:
+    """Acquire a short-TTL Valkey lease; returns None when cache is absent or unavailable."""
+    if cache is None:
+        return None
+    lk = reflect_lock_key(tenant_id, agent_id)
+    try:
+        acquired = await cache.set_nx(
+            key=lk,
+            value=owner_id.encode("utf-8"),
+            ttl_seconds=max(1, int(ttl_seconds)),
+        )
+        if acquired:
+            return True
+        holder = await cache.get(key=lk)
+        if holder is not None and holder.decode("utf-8", errors="ignore") == owner_id:
+            await cache.expire(key=lk, ttl_seconds=max(1, int(ttl_seconds)))
+            return True
+        return False
+    except Exception as exc:  # noqa: BLE001  # reason: fail over to PostgreSQL distillation_leases on cache loss
+        logger.debug("Valkey reflect lease unavailable, falling back to DB lease: %s", exc)
+        return None
+
+
+async def release_reflect_lease(
+    cache: CachePort | None,
+    *,
+    tenant_id: str,
+    agent_id: str,
+    owner_id: str,
+) -> None:
+    """Release a Valkey reflect lease only if still held by ``owner_id``."""
+    if cache is None:
+        return
+    lk = reflect_lock_key(tenant_id, agent_id)
+    try:
+        holder = await cache.get(key=lk)
+        if holder is not None and holder.decode("utf-8", errors="ignore") == owner_id:
+            await cache.delete(key=lk)
+    except Exception as exc:  # noqa: BLE001  # reason: lease release failure expires via short TTL
+        logger.debug("Valkey reflect lease release ignored: %s", exc)
+
+
+async def check_distill_cooldown(
+    cache: CachePort | None,
+    *,
+    tenant_id: str,
+    agent_id: str,
+    cooldown_seconds: int = DISTILL_COOLDOWN_SECONDS,
+) -> bool | None:
+    """Return True if cooldown gate passed, False if rate-limited, None if cache unavailable."""
+    if cache is None or cooldown_seconds <= 0:
+        return None if cache is None else True
+    ck = distill_cooldown_key(tenant_id, agent_id)
+    try:
+        return await cache.set_nx(
+            key=ck,
+            value=b"1",
+            ttl_seconds=max(1, int(cooldown_seconds)),
+        )
+    except Exception as exc:  # noqa: BLE001  # reason: degrade to in-process cooldown on cache loss
+        logger.debug("Valkey distill cooldown unavailable: %s", exc)
         return None

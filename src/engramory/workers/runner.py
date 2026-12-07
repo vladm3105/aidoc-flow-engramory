@@ -22,12 +22,14 @@ from engramory.core.experience import EXPERIENCE_EVENT_KINDS, ExperienceEvent
 from engramory.core.models import ValidationError
 from engramory.core.poisoning_guard import MemoryPoisoningError
 from engramory.core.repository import Repository
-from engramory.ports import CachePort, EventsPort, LLMPort, StoragePort, VectorPort
+from engramory.ports import CachePort, EventsPort, GraphPort, LLMPort, StoragePort, VectorPort
 from engramory.workers.distillation import consolidate, reflect
 
 logger = logging.getLogger("engramory.worker")
 DEFAULT_INTERVAL_SEC = 300
 DEFAULT_EVENTS_TOPIC = "engramory.events.>"
+DEFAULT_WAKE_TOPIC = "engramory.reflect.wake.>"
+DEFAULT_WAKE_DEBOUNCE_SEC = 2.0
 WORKER_DLQ_TOPIC = "engramory.dlq.worker"
 _EVENT_KIND_PREFIXES = frozenset(k.split(".", 1)[0] for k in EXPERIENCE_EVENT_KINDS)
 
@@ -106,7 +108,10 @@ async def run_worker_loop(
     events: EventsPort | None = None,
     storage: StoragePort | None = None,
     cache: CachePort | None = None,
+    graph: GraphPort | None = None,
     events_topic: str = DEFAULT_EVENTS_TOPIC,
+    wake_topic: str = DEFAULT_WAKE_TOPIC,
+    wake_debounce_sec: float = DEFAULT_WAKE_DEBOUNCE_SEC,
     interval_sec: float | None = None,
     tenant_id: str | None = None,
     heartbeat_path: Path = HEARTBEAT_PATH,
@@ -119,7 +124,47 @@ async def run_worker_loop(
     )
 
     shutdown_event = asyncio.Event()
+    wake_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    async def _wake_listener() -> None:
+        if events is None or not wake_topic:
+            return
+        last_wake_by_target: dict[tuple[str, str], float] = {}
+        try:
+            stream = events.subscribe(topic=wake_topic)
+        except Exception as sub_exc:  # noqa: BLE001  # reason: worker loop continues polling if wake listener fails to attach
+            logger.debug("Reflection wake listener disabled: %s", sub_exc)
+            return
+        try:
+            async for ev in stream:
+                if shutdown_event.is_set():
+                    break
+                ev_tenant = str(ev.get("tenant_id") or tenant_id or "").strip()
+                ev_agent = str(ev.get("agent_id") or "").strip()
+                if tenant_id is not None and ev_tenant and ev_tenant != tenant_id:
+                    continue
+                key = (ev_tenant, ev_agent)
+                now_mono = time.monotonic()
+                prev = last_wake_by_target.get(key)
+                if prev is not None and (now_mono - prev) < max(0.0, float(wake_debounce_sec)):
+                    continue
+                last_wake_by_target[key] = now_mono
+                wake_event.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception as listen_exc:  # noqa: BLE001  # reason: wake listener error must not kill polling fallback
+            logger.debug("Reflection wake listener exited: %s", listen_exc)
+        finally:
+            aclose_fn = getattr(stream, "aclose", None)
+            if callable(aclose_fn):
+                res_aclose = aclose_fn()
+                if inspect.isawaitable(res_aclose):
+                    await res_aclose
+
+    wake_task: asyncio.Task[None] | None = (
+        loop.create_task(_wake_listener()) if events is not None else None
+    )
 
     def _on_shutdown_signal(sig_name: str) -> None:
         logger.info("Received %s signal, stopping background worker gracefully...", sig_name)
@@ -153,6 +198,7 @@ async def run_worker_loop(
 
     try:
         while not shutdown_event.is_set():
+            wake_event.clear()
             start_time = time.monotonic()
             pass_ok = True
             try:
@@ -228,6 +274,7 @@ async def run_worker_loop(
                             llm=llm,
                             vector=vector,
                             cache=cache,
+                            graph=graph,
                         )
                         total_created += created
                         await consolidate(
@@ -281,22 +328,37 @@ async def run_worker_loop(
                 if pass_ok:
                     _touch_heartbeat(heartbeat_path)
 
-            # 3. Wait for interval or shutdown signal while keeping heartbeat fresh
+            # 3. Wait for interval, wake event, or shutdown signal while keeping heartbeat fresh
             deadline = time.monotonic() + interval
-            while not shutdown_event.is_set():
+            while not shutdown_event.is_set() and not wake_event.is_set():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                step_timeout = min(HEARTBEAT_TICK_MAX_SEC, remaining)
+                wait_shutdown = asyncio.create_task(shutdown_event.wait())
+                wait_wake = asyncio.create_task(wake_event.wait())
                 try:
-                    await asyncio.wait_for(
-                        shutdown_event.wait(),
-                        timeout=min(HEARTBEAT_TICK_MAX_SEC, remaining),
+                    done, pending = await asyncio.wait(
+                        (wait_shutdown, wait_wake),
+                        timeout=step_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                except TimeoutError:
-                    if pass_ok:
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if not done and pass_ok:
                         _touch_heartbeat(heartbeat_path)
+                except asyncio.CancelledError:
+                    for t in (wait_shutdown, wait_wake):
+                        if not t.done():
+                            t.cancel()
+                    raise
     finally:
-        for adapter in (cache, llm, events, storage, vector, repo):
+        if wake_task is not None and not wake_task.done():
+            wake_task.cancel()
+            await asyncio.gather(wake_task, return_exceptions=True)
+        for adapter in (cache, graph, llm, events, storage, vector, repo):
             if adapter is None:
                 continue
             closer = getattr(adapter, "close", None) or getattr(adapter, "aclose", None)
@@ -319,6 +381,9 @@ def start_daemon(
     events: EventsPort | None = None,
     storage: StoragePort | None = None,
     cache: CachePort | None = None,
+    graph: GraphPort | None = None,
+    wake_topic: str = DEFAULT_WAKE_TOPIC,
+    wake_debounce_sec: float = DEFAULT_WAKE_DEBOUNCE_SEC,
     interval_sec: float | None = None,
     tenant_id: str | None = None,
 ) -> int:
@@ -337,6 +402,9 @@ def start_daemon(
                 events=events,
                 storage=storage,
                 cache=cache,
+                graph=graph,
+                wake_topic=wake_topic,
+                wake_debounce_sec=wake_debounce_sec,
                 interval_sec=interval_sec,
                 tenant_id=tenant_id,
             )
