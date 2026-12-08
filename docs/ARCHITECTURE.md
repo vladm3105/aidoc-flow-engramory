@@ -12,7 +12,7 @@ watched_paths:
   - "src/engramory/ports/vector.py"
   - "src/engramory/access/surface.py"
   - "db/migrations/0001_init_memory.sql"
-last_verified: "2026-11-22"
+last_verified: "2026-12-06"
 ---
 
 # Engramory — Target Architecture
@@ -109,6 +109,17 @@ The **Knowledge core** and **Memory core** are two *bounded cores of one platfor
 - **Pooled PostgreSQL 18 Spine & Index Hygiene (`M1`):** `Repository` uses a lazy per-event-loop `psycopg_pool.AsyncConnectionPool` translating driver/pool errors to `StoreUnavailable`, backed by migration `0013` hot-path partial/composite indexes, dedicated `set_kb_blobs_updated_at()`, nullable `embedding_model`, and `fk_kb_sections_blob` (`ON DELETE SET NULL`).
 - **Immutability, Layer Boundaries & Portability (`M2`, `M4`, `M5`, `L4`):** Core entities enforce deep freezing (`MappingProxyType`/tuples), `core/poisoning_guard.py` sits in `core/` (with `access/poisoning_guard.py` compatibility shim), `cli.py` routes through unified `adapters_for_profile()` with clean loop teardown, Windows/CRLF/POSIX `.as_posix()` paths validate cleanly, and `Taskfile.yml` / CI enforce `>= 85%` coverage over live `pgvector/pgvector:pg18` and `neo4j:5.26-community`.
 
+### PLAN-027 Phase 3: L2 GraphRAG, Multi-Worker Leases & Async Telemetry (`CHG-016`)
+
+- **Scope-Isolated L2 GraphRAG (`G7`):** During `reflect()`, shared-scope (`project`/`domain`/`space`) L2 memories project `MEMORY` entities and `DERIVED_FROM`/`REFERENCES` edges (`chg_id`, `plan_id`, `doc_id`, `project:<id>`) with `stub: true` FK guards into PostgreSQL and optional `GraphPort.project_batch()`, while private `scope="agent"` memories stay excluded. `GraphPort`, PostgreSQL CTEs, and `Neo4jGraphAdapter` enforce `agent_id` ownership on `scope="agent"` traversals, keep `MEMORY` out of SDD `purge_stale_*` / `context_slice` / `blast_radius`, and expand `memory_search(expand_graph=True)` across provenance anchors.
+- **Multi-Worker Leases & Event Wake (`G4`, `G11`):** `reflect()` coordinates via Valkey `NX EX 120` lease (`eng:lock:reflect:<hash>`) with PostgreSQL `distillation_leases` fallback, `consolidate_memories()` guards concurrent runs with `pg_try_advisory_xact_lock`, `workers/runner.py` subscribes concurrently to `engramory.reflect.wake.>` (2s debounce) while wiring `GraphPort`, and `memory_distill` exposes a self-scoped 60s cooldown MCP/surface trigger.
+- **Async Read-Path Telemetry (`G12`):** `AccessSurface.memory_search()` mints in-process RFC 9562 UUIDv7 `retrieval_id`s through `RetrievalTelemetryBatcher`, batching idempotent `memory_retrievals` + `memory_usage_stats` flushes (`ON CONFLICT (id) DO NOTHING`, zero `UPDATE memories` row locks) and deterministically awaiting `flush_for_retrieval()` before `memory_feedback`.
+
+### PLAN-027 Phase 4: 24x7 Production Hardening (`CHG-017`)
+
+- **Event-Driven SSE & Cross-Replica Valkey Relay (`G13`):** `sse_endpoint` (`src/engramory/mcp/server.py`) replaces `0.1s` task polling with single-task `asyncio.wait(..., timeout=15.0)` keepalive streaming (`: keepalive\n\n`), enforces `ENGRAMORY_MAX_SSE_SESSIONS` (`256`) + idle eviction (`HTTP 503`), and validates `eng:sse:meta:{session_id}` principal ownership before `eng:sse:{session_id}` Pub/Sub relay (`HTTP 403` / `-32003` on mismatch).
+- **FK-Safe Retention & Adapter Resilience (`G14`):** Migration `0015` adds retention indexes (`idx_memories_tenant_superseded_valid_to`, `idx_memory_retrievals_tenant_retrieved_at`) and `fk_memories_supersedes` (`ON DELETE SET NULL`), paired with throttled bounded `Repository.prune_retention_batch()` sweeps that preserve multi-variant pending episodes, active `semantic`/`procedural` memories, and `audit_records`. `ValkeyCacheAdapter` enforces zero-Lua `MULTI/EXEC` ZSET sliding-window rate limits (`HTTP 429` / `-32029` + `Retry-After`), `CircuitBreaker` guards `LiteLLMAdapter` and `Neo4jGraphAdapter` (failing over to PostgreSQL CTE), and dependency-free `OtlpTelemetry` exports `/v1/{metrics,traces}` over `httpx` alongside `/health` `valkey`/`nats` probes.
+
 ---
 
 ## The portability matrix (the heart of this design)
@@ -120,8 +131,8 @@ Each capability is accessed through a port; here are the adapters per environmen
 | **Relational + Vector** (`VectorPort`) | **PostgreSQL 18** + **pgvector** (Docker) | Cloud SQL / **AlloyDB** for PostgreSQL (pgvector) | Azure Database for PostgreSQL Flexible Server (pgvector) |
 | **Graph** (`GraphPort`, `Decision D17`) | **PostgreSQL 18** (canonical entities/edges + `1–2` hop CTEs) + **Neo4j 5.26 Community** (`Adopt`, `stage-neo4j` / Docker) as needed for multi-hop Cypher, lineage & GraphRAG | **Neo4j Aura** (managed, on GCP) or pure-Postgres | **Neo4j Aura** (managed, on Azure) or managed Apache AGE |
 | **Object & Multimodal Blob storage** (`StoragePort`, `Rule D14a`/`D14b`) | **PostgreSQL 18 Chunked Blob CAS (`PgBlobStorageAdapter` in `TABLESPACE ts_blob_cold` up to `20 GB+`)** or **OCI Object Storage** (`LocalFsBackend` for offline tests; see [MULTIMODAL_AND_POSTGRES_BLOB_STORAGE.md](MULTIMODAL_AND_POSTGRES_BLOB_STORAGE.md)) | Cloud Storage (GCS) or AlloyDB / Cloud SQL Chunked Blob CAS | Azure Blob Storage or Flexible Server Chunked Blob CAS |
-| **Cache / session L1** (`CachePort`) | Redis (Docker) | Memorystore for Redis | Azure Cache for Redis |
-| **LLM + embeddings** (`LLMPort`) | **LiteLLM → Ollama** (local models) | LiteLLM → **Vertex AI Model Garden** | LiteLLM → **Azure OpenAI / AI Foundry** |
+| **Cache / session L1** (`CachePort`) | **Valkey 8** (`ValkeyCacheAdapter` via `redis.asyncio`, fail-open <=150ms) | Memorystore for Redis/Valkey | Azure Cache for Redis |
+| **LLM + embeddings** (`LLMPort`) | **LiteLLM → Ollama / Infiro** (pooled `httpx.AsyncClient` keep-alive transport) | LiteLLM → **Vertex AI Model Garden** | LiteLLM → **Azure OpenAI / AI Foundry** |
 | **Secrets** (`SecretsPort`) | Docker env / SOPS / Infisical | Secret Manager | Azure Key Vault |
 | **Identity / auth** (gateway concern, not a core port) | **Keycloak / Authentik** (OIDC) | Identity Platform | Entra ID (Azure AD B2C) |
 | **Events** (`EventsPort`) | Redis Streams / NATS | Pub/Sub | Azure Service Bus / Event Grid |
@@ -168,7 +179,7 @@ This is the key upgrade: memory is no longer only per-tenant — **each agent ha
 | Layer | Lifespan | Backend (dev → cloud) | Notes |
 |---|---|---|---|
 | **L0 Knowledge base** | permanent | Postgres + object storage | Documents/sections (RAC ingestion + Nexus spaces) |
-| **L1 Short-term** | session / project | Redis (session) + Postgres (project working set) | Distilled into L2 at project end |
+| **L1 Short-term** | session / project (TTL `7200s`) | **Valkey ring buffer (`eng:l1:*`)** + **Postgres cold fallback** | Sub-20ms unreflected working memory via `memory_search` & `memory_recent_episodes` until `reflect()` |
 | **L2 Long-term distilled** | permanent | **Postgres (canonical)** | Three types below |
 | **L3 Agent identity + distillation** | permanent, evolving | Postgres + worker | Per-agent profile + reflection/consolidation jobs |
 
@@ -207,7 +218,7 @@ agent_profiles(
 consolidation_runs(id, agent_id, started_at, finished_at, stats jsonb)
 ```
 
-(The schema block spans migrations `0001`–`0011`. Migration `0003` adds `episodes.content_hash`, `memories.status/source_trust/ts_lex`, `memory_retrievals`, `audit_records`, and L0 `kb_sections`; migration `0009` scopes `agent_profiles` by `(tenant_id, agent_id)`; migration `0010` adds `kb_blobs`, `kb_blob_chunks`, `kb_blob_chunks_large`, and multimodal columns on `kb_sections`; migration `0011` (`CHG-010`) enables `FORCE ROW LEVEL SECURITY` with `app.tenant_id` GUC isolation across all 14 tenant tables, provisions `engramory_app` / `engramory_worker` non-owner roles, converts `v_ambient_memory_active` to `security_invoker = true`, enforces composite `(tenant_id, doc_id, step_uid)` keys, and pairs with scoped `VectorPort.delete(tenant_id)` / `GraphPort` filters and FastAPI MCP Bearer transport.)
+(The schema block spans migrations `0001`–`0014`. Migration `0003` adds `episodes.content_hash`, `memories.status/source_trust/ts_lex`, `memory_retrievals`, `audit_records`, and L0 `kb_sections`; migration `0009` scopes `agent_profiles` by `(tenant_id, agent_id)`; migration `0010` adds `kb_blobs`, `kb_blob_chunks`, `kb_blob_chunks_large`, and multimodal columns on `kb_sections`; migration `0011` (`CHG-010`) enables `FORCE ROW LEVEL SECURITY` with `app.tenant_id` GUC isolation across canonical tenant tables and provisions `engramory_app` / `engramory_worker` non-owner roles; migration `0014` (`CHG-014`) adds `(tenant_id, agent_id, episode_id)` lookup + unique variant indexes plus RLS-hardened `memory_usage_stats` and `distillation_leases` tables.)
 
 Because `content_raw` and `provenance` are always kept and `embedding` is marked regenerable, **the brain survives any model or platform migration** — you re-embed from `content_raw`, you don't re-architect.
 
@@ -226,8 +237,8 @@ Nexus's existing Trading `learning:` block (`post_trade_review`, `meta_review_fr
 Engramory's primary storage and retrieval spine is implemented **natively in PostgreSQL** (migration 0003):
 
 - **Native storage & indexing:** `memories` table with `VECTOR` embeddings, generated `ts_lex` full-text search GIN index, and partial indexes for active valid memories.
-- **Native hybrid retrieval:** `kb_sections` (`Repository.search_kb_sections`) executes 3-leg Reciprocal Rank Fusion combining dense vector cosine similarity, sparse full-text `ts_lex` lexical ranking, and substring matching, while `Repository.get_memories` ranks scoped `memories` by cosine distance, substring boost, and recency (`valid_from DESC`) (SPEC-03).
-- **Native distillation:** Built-in in-process reflection worker (`engramory memory distill`) projecting raw episodes into dense memories.
+- **Native hybrid retrieval:** `kb_sections` (`Repository.search_kb_sections`) executes 3-leg Reciprocal Rank Fusion combining dense vector cosine similarity, sparse full-text `ts_lex` lexical ranking, and substring matching, while `Repository.get_memories_scored` ranks scoped `memories` using weighted vector similarity, lexical rank, `confidence`, `source_trust` priors, and type-differentiated recency decay across optional `memory_types` filters (SPEC-03).
+- **Native distillation & atomic supersession:** Built-in reflection worker (`engramory memory distill`) resolves configured Infiro/LiteLLM models dynamically (`brain_config` / `ENGRAMORY_DISTILLER_MODEL` / `ENGRAMORY_CHAT_MODEL` / `"chat"`), honors `type_hint`, and pairs with atomic `memory_supersede` lineage preservation.
 
 The cores define an optional `MemoryPort` for advanced distillation algorithms:
 

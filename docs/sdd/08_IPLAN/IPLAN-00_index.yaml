@@ -5,8 +5,8 @@ metadata:
   schema_version: "1.0"
   document_type: "iplan-registry"
   layer: 8
-  total_plans: 13
-  last_updated: "2026-11-22"
+  total_plans: 15
+  last_updated: "2026-12-06"
 
 registry:
   plans:
@@ -179,7 +179,59 @@ registry:
       files_done: 95
       skipped: []
       depends_on: ["IPLAN-12"]
+    - id: "IPLAN-14"
+      title: "Memory Type Integration, Infiro Distillation Routing, Composite Ranking & Migration 0014"
+      source_spec: "@spec: SPEC-01"
+      scope: "Config-driven Infiro distiller routing, MemoryHit metadata & memory_types filtering, type_hint & memory_supersede, weighted confidence/trust/type-decay ranking, consolidation lineage fixes, and Migration 0014"
+      status: "Completed"
+      status_date: "2026-12-06"
+      complexity: 4
+      session_count: 1
+      sessions_completed: 1
+      files_declared: 20
+      files_done: 20
+      skipped: []
+      depends_on: ["IPLAN-13"]
+    - id: "IPLAN-15"
+      title: "Near-Real-Time Valkey Memory Cache & Pooled LiteLLMAdapter"
+      source_spec: "@spec: SPEC-06"
+      scope: "CachePort + fail-open ValkeyCacheAdapter, lazy httpx.AsyncClient pooling in LiteLLMAdapter, Tier-1 L1 working-memory buffer with PG fallback, Tier-2 float32 query embedding cache, Tier-3 nonce-epoch L2/L0 read cache and L3 profile cache"
+      status: "Completed"
+      status_date: "2026-12-06"
+      complexity: 4
+      session_count: 1
+      sessions_completed: 1
+      files_declared: 24
+      files_done: 24
+      skipped: []
+      depends_on: ["IPLAN-14"]
+    - id: "IPLAN-16"
+      title: "L2 GraphRAG Isolation, Multi-Worker Leases & Async Retrieval Telemetry"
+      source_spec: "@spec: SPEC-03"
+      scope: "Scope-isolated L2 MEMORY GraphRAG projection and provenance anchor expansion, Valkey/PG distributed reflect leases, advisory consolidate locks, debounced NATS wake listener, self-scoped memory_distill tool, and async UUIDv7 RetrievalTelemetryBatcher"
+      status: "Completed"
+      status_date: "2026-12-06"
+      complexity: 4
+      session_count: 1
+      sessions_completed: 1
+      files_declared: 26
+      files_done: 26
+      skipped: []
+      depends_on: ["IPLAN-15"]
+    - id: "IPLAN-17"
+      title: "24x7 Production Hardening: SSE Event Gateway, Retention, Rate Limits & OTLP"
+      source_spec: "@spec: SPEC-01"
+      scope: "Event-driven SSE gateway with Valkey session relay, Migration 0015 FK-safe retention & worker sweeps, zero-Lua MULTI/EXEC ZSET rate limiting, LiteLLM/Neo4j circuit breakers, dependency-free OTLP telemetry, /health Valkey/NATS/pool probes, and 24x7 load tests"
+      status: "Completed"
+      status_date: "2026-12-06"
+      complexity: 4
+      session_count: 1
+      sessions_completed: 1
+      files_declared: 29
+      files_done: 29
+      skipped: []
+      depends_on: ["IPLAN-16"]
 
 # Build order (topological): IPLAN-06 (ports) → IPLAN-02 (store) →
-# IPLAN-03/04 (retrieval/distillation) → IPLAN-01 (access) → IPLAN-05/07/08/09 (KB compat, CLI, Multimodal CAS, Virtual Employee Brain) → IPLAN-10 (Wave P0) → IPLAN-11 (Wave P1) → IPLAN-12 (Wave P2) → IPLAN-13 (Wave P3).
-build_order: ["IPLAN-06", "IPLAN-02", "IPLAN-03", "IPLAN-04", "IPLAN-01", "IPLAN-05", "IPLAN-07", "IPLAN-08", "IPLAN-09", "IPLAN-10", "IPLAN-11", "IPLAN-12", "IPLAN-13"]
+# IPLAN-03/04 (retrieval/distillation) → IPLAN-01 (access) → IPLAN-05/07/08/09 (KB compat, CLI, Multimodal CAS, Virtual Employee Brain) → IPLAN-10 (Wave P0) → IPLAN-11 (Wave P1) → IPLAN-12 (Wave P2) → IPLAN-13 (Wave P3) → IPLAN-14 (PLAN-027 Phase 1) → IPLAN-15 (PLAN-027 Phase 2) → IPLAN-16 (PLAN-027 Phase 3) → IPLAN-17 (PLAN-027 Phase 4).
+build_order: ["IPLAN-06", "IPLAN-02", "IPLAN-03", "IPLAN-04", "IPLAN-01", "IPLAN-05", "IPLAN-07", "IPLAN-08", "IPLAN-09", "IPLAN-10", "IPLAN-11", "IPLAN-12", "IPLAN-13", "IPLAN-14", "IPLAN-15", "IPLAN-16", "IPLAN-17"]

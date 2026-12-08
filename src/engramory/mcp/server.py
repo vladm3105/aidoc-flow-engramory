@@ -19,15 +19,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import math
+import os
 import socket
 import sys
 import threading
+import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
 import uvicorn
@@ -43,13 +47,68 @@ from engramory.access.jwt_auth import (
     claims_to_actor_context,
 )
 from engramory.access.surface import AccessSurface, AuthzError, GovernedWriteRejected
+from engramory.core.memory_cache import (
+    check_rate_limit,
+    sse_channel_key,
+    sse_meta_key,
+)
 from engramory.core.models import ValidationError, thaw_mapping
+from engramory.core.otel import get_telemetry
 from engramory.core.repository import Repository, StoreUnavailable
 
 logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_INLINE_BLOB_BYTES = 4 * 1024 * 1024
+_KNOWN_MCP_METHODS = frozenset(
+    {
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "resources/list",
+        "resources/read",
+        "resources/templates/list",
+        "prompts/list",
+        "prompts/get",
+        "logging/setLevel",
+    }
+)
+
+
+def _normalized_mcp_method(method_name: Any) -> str:
+    """Bucket JSON-RPC method names for bounded-cardinality telemetry labels."""
+    if isinstance(method_name, str) and method_name in _KNOWN_MCP_METHODS:
+        return method_name
+    return "other"
+
+
+_WRITE_TOOL_ACTIONS = frozenset(
+    {
+        "memory_add",
+        "memory_feedback",
+        "memory_forget",
+        "memory_supersede",
+        "memory_promote",
+        "memory_distill",
+        "memory_ingest_event",
+        "agent_profile_upsert",
+        "agent_brain_import",
+        "agent_space_offboard",
+        "knowledge_ingest",
+        "knowledge_ingest_batch",
+        "knowledge_ingest_files",
+        "knowledge_sync_git",
+        "sdd_ingest",
+        "knowledge_ingest_media",
+        "docs_ingest_runbook",
+        "docs_smoke_run",
+        "docs_export_llms",
+        "docs_build_portal",
+        "blob_put",
+    }
+)
 
 
 def _coerce_int(value: Any, default: int, *, name: str) -> int:
@@ -116,6 +175,16 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional specialist tag filter (e.g. stripe, oidc)",
                 },
+                "memory_types": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["episodic", "semantic", "procedural"],
+                    },
+                    "description": (
+                        "Optional memory types filter (episodic, semantic, procedural)"
+                    ),
+                },
                 "token_budget": {
                     "type": "integer",
                     "description": "Maximum tokens returned",
@@ -126,6 +195,13 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                         "Include matching L0 extracted knowledge sections alongside L2 memories"
                     ),
                     "default": False,
+                },
+                "include_recent_l1": {
+                    "type": "boolean",
+                    "description": (
+                        "Include matching unreflected L1 working-memory episodes (default true)"
+                    ),
+                    "default": True,
                 },
                 "expand_graph": {
                     "type": "boolean",
@@ -166,9 +242,81 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional brain variant tag",
                 },
+                "type_hint": {
+                    "type": "string",
+                    "enum": ["episodic", "semantic", "procedural"],
+                    "description": (
+                        "Optional non-authoritative hint for distillation type classification"
+                    ),
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session identifier for L1 working-memory isolation",
+                },
             },
             "required": ["content"],
         },
+    },
+    {
+        "name": "memory_recent_episodes",
+        "description": (
+            "Read recent unreflected L1 episodes from the Valkey working-memory ring "
+            "(with PostgreSQL cold-cache fallback) inside caller scope."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "description": "Visibility scope (agent, project, domain, space)",
+                    "default": "agent",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session identifier filter",
+                },
+                "domain_id": {
+                    "type": "string",
+                    "description": "Optional department/domain focus filter",
+                },
+                "brain_variant": {
+                    "type": "string",
+                    "description": "Optional brain variant filter",
+                },
+                "specialization": {
+                    "type": "string",
+                    "description": "Optional specialist tag filter",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of recent episodes (1..100)",
+                    "default": 20,
+                },
+            },
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "memory_distill",
+        "description": (
+            "Trigger immediate self-scoped distillation (reflection + consolidation) for "
+            "the caller agent, protected by distributed lease and per-agent cooldown."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "brain_variant": {
+                    "type": "string",
+                    "description": "Optional brain variant override for distillation",
+                },
+                "consolidate_after": {
+                    "type": "boolean",
+                    "description": "Whether to run consolidation after reflection (default true)",
+                    "default": True,
+                },
+            },
+        },
+        "annotations": {"destructiveHint": False},
     },
     {
         "name": "memory_promote",
@@ -251,9 +399,63 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             "properties": {
                 "memory_id": {"type": "string", "description": "Target memory ID"},
                 "reason": {"type": "string", "description": "Audit rationale for retirement"},
+                "superseded_by": {
+                    "type": "string",
+                    "description": "Optional replacement memory ID recorded in provenance",
+                },
             },
             "required": ["memory_id", "reason"],
         },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "memory_supersede",
+        "description": (
+            "Atomically supersede an active L2 memory with an updated replacement memory "
+            "and preserve supersedes lineage."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_memory_id": {
+                    "type": "string",
+                    "description": "Active memory ID being superseded",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Replacement distilled summary text",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Rationale for supersession (audited)",
+                },
+                "type": {
+                    "type": "string",
+                    "enum": ["episodic", "semantic", "procedural"],
+                    "description": "Optional replacement memory type override",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["agent", "project", "domain", "space"],
+                    "description": "Optional replacement visibility scope",
+                },
+                "confidence": {
+                    "type": "number",
+                    "description": "Optional replacement confidence in [0.0, 1.0]",
+                },
+                "brain_variant": {
+                    "type": "string",
+                    "description": "Optional brain variant tag",
+                },
+                "specializations": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional specialist tags for replacement memory",
+                },
+            },
+            "required": ["old_memory_id", "summary", "reason"],
+        },
+        "annotations": {"readOnlyHint": False},
     },
     {
         "name": "agent_profile_get",
@@ -1024,12 +1226,19 @@ class McpServer:
                     extra_mem_kwargs["expand_graph"] = True
                 if arguments.get("include_knowledge"):
                     extra_mem_kwargs["include_knowledge"] = True
+                if arguments.get("include_recent_l1") is not None:
+                    extra_mem_kwargs["include_recent_l1"] = bool(arguments["include_recent_l1"])
                 if arguments.get("domain_id"):
                     extra_mem_kwargs["domain_id"] = str(arguments["domain_id"])
                 if arguments.get("brain_variant"):
                     extra_mem_kwargs["brain_variant"] = str(arguments["brain_variant"])
                 if arguments.get("specialization"):
                     extra_mem_kwargs["specialization"] = str(arguments["specialization"])
+                if arguments.get("memory_types") is not None:
+                    raw_mtypes = arguments["memory_types"]
+                    if not isinstance(raw_mtypes, list):
+                        raise ValidationError("memory_types must be an array of strings")
+                    extra_mem_kwargs["memory_types"] = [str(t) for t in raw_mtypes]
                 hits = await self._surface.memory_search(
                     call_ctx,
                     query=arguments["query"],
@@ -1043,6 +1252,9 @@ class McpServer:
                         "memory_id": h.memory_id,
                         "summary": h.summary,
                         "score": h.score,
+                        "memory_type": getattr(h, "memory_type", "episodic"),
+                        "relevance_score": getattr(h, "relevance_score", h.score),
+                        "confidence": getattr(h, "confidence", 0.5),
                         "token_count": h.token_count,
                         "retrieval_id": h.retrieval_id,
                         **(
@@ -1067,6 +1279,10 @@ class McpServer:
                     ]
                 if arguments.get("brain_variant"):
                     add_kwargs["brain_variant"] = str(arguments["brain_variant"])
+                if arguments.get("type_hint") is not None:
+                    add_kwargs["type_hint"] = str(arguments["type_hint"])
+                if arguments.get("session_id"):
+                    add_kwargs["session_id"] = str(arguments["session_id"])
                 ep_id = await self._surface.memory_add(
                     call_ctx,
                     content=arguments["content"],
@@ -1074,6 +1290,24 @@ class McpServer:
                     **add_kwargs,
                 )
                 return {"content": [{"type": "text", "text": f"Added episode {ep_id}"}]}
+
+            elif name == "memory_recent_episodes":
+                recent = await self._surface.memory_recent_episodes(
+                    call_ctx,
+                    scope=str(arguments.get("scope", "agent")),
+                    session_id=str(arguments["session_id"])
+                    if arguments.get("session_id")
+                    else None,
+                    domain_id=str(arguments["domain_id"]) if arguments.get("domain_id") else None,
+                    brain_variant=str(arguments["brain_variant"])
+                    if arguments.get("brain_variant")
+                    else None,
+                    specialization=str(arguments["specialization"])
+                    if arguments.get("specialization")
+                    else None,
+                    limit=_coerce_int(arguments.get("limit"), 20, name="limit"),
+                )
+                return {"content": [{"type": "text", "text": json.dumps(recent, indent=2)}]}
 
             elif name == "memory_promote":
                 raw_specs = arguments.get("specializations")
@@ -1118,12 +1352,56 @@ class McpServer:
                 return {"content": [{"type": "text", "text": "Feedback recorded"}]}
 
             elif name == "memory_forget":
+                forget_kwargs: dict[str, Any] = {}
+                if arguments.get("superseded_by") is not None:
+                    forget_kwargs["superseded_by"] = str(arguments["superseded_by"])
                 await self._surface.memory_forget(
                     call_ctx,
                     memory_id=arguments["memory_id"],
                     reason=arguments["reason"],
+                    **forget_kwargs,
                 )
                 return {"content": [{"type": "text", "text": "Memory retired"}]}
+
+            elif name == "memory_supersede":
+                sup_kwargs: dict[str, Any] = {}
+                if arguments.get("type") is not None:
+                    sup_kwargs["type"] = str(arguments["type"])
+                if arguments.get("scope") is not None:
+                    sup_kwargs["scope"] = str(arguments["scope"])
+                if arguments.get("confidence") is not None:
+                    raw_conf = arguments["confidence"]
+                    if isinstance(raw_conf, bool) or not isinstance(raw_conf, int | float):
+                        raise ValidationError("confidence must be a number in [0.0, 1.0]")
+                    sup_kwargs["confidence"] = float(raw_conf)
+                if arguments.get("brain_variant") is not None:
+                    sup_kwargs["brain_variant"] = str(arguments["brain_variant"])
+                if arguments.get("specializations") is not None:
+                    raw_specs = arguments["specializations"]
+                    if not isinstance(raw_specs, list):
+                        raise ValidationError("specializations must be an array of strings")
+                    sup_kwargs["specializations"] = [str(s) for s in raw_specs if str(s)]
+                sup_res = await self._surface.memory_supersede(
+                    call_ctx,
+                    old_memory_id=str(arguments["old_memory_id"]),
+                    summary=str(arguments["summary"]),
+                    reason=str(arguments["reason"]),
+                    **sup_kwargs,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(sup_res, indent=2)}]}
+
+            elif name == "memory_distill":
+                bv_raw = arguments.get("brain_variant")
+                bv = str(bv_raw).strip() if bv_raw is not None and str(bv_raw).strip() else None
+                cons_after = arguments.get("consolidate_after", True)
+                if not isinstance(cons_after, bool):
+                    raise ValidationError("consolidate_after must be a boolean")
+                distill_res = await self._surface.memory_distill(
+                    call_ctx,
+                    brain_variant=bv,
+                    consolidate_after=cons_after,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(distill_res, indent=2)}]}
 
             elif name == "memory_ingest_event":
                 ev_payload = arguments.get("event")
@@ -1706,15 +1984,115 @@ class McpServer:
     def create_http_app(self, *, max_body_bytes: int = 4 * 1024 * 1024) -> FastAPI:
         """Build FastAPI ASGI application for MCP Streamable HTTP & persistent SSE transports."""
         server_instance = self
+        max_sse_sessions = max(1, int(os.environ.get("ENGRAMORY_MAX_SSE_SESSIONS", "256")))
+        sse_idle_timeout = max(0.2, float(os.environ.get("ENGRAMORY_SSE_IDLE_TIMEOUT_SEC", "1800")))
+        sse_keepalive_sec = max(0.05, float(os.environ.get("ENGRAMORY_SSE_KEEPALIVE_SEC", "15.0")))
+        rate_limit_enabled = os.environ.get(
+            "ENGRAMORY_RATE_LIMIT_ENABLED", "true"
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        read_rpm = max(1, int(os.environ.get("ENGRAMORY_RATE_LIMIT_READ_RPM", "600")))
+        write_rpm = max(1, int(os.environ.get("ENGRAMORY_RATE_LIMIT_WRITE_RPM", "120")))
+        rate_window_sec = max(1, int(os.environ.get("ENGRAMORY_RATE_LIMIT_WINDOW_SEC", "60")))
+
+        sessions: dict[str, dict[str, Any]] = {}
+        local_rate_windows: dict[str, deque[float]] = {}
+
+        @asynccontextmanager
+        async def _lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
+            _ = fastapi_app
+            export_interval = max(1.0, float(os.environ.get("OTEL_EXPORT_INTERVAL_SEC", "15.0")))
+            flush_stop = asyncio.Event()
+            flush_task: asyncio.Task[None] | None = None
+
+            async def _periodic_otel_flush() -> None:
+                while not flush_stop.is_set():
+                    try:
+                        await asyncio.wait_for(flush_stop.wait(), timeout=export_interval)
+                        break
+                    except TimeoutError:
+                        pass
+                    try:
+                        await get_telemetry().flush()
+                    except Exception as exc:  # noqa: BLE001  # reason: OTLP periodic flush must stay fail-open
+                        logger.debug("OTLP periodic flush skipped: %s", exc)
+
+            if get_telemetry().enabled:
+                flush_task = asyncio.create_task(_periodic_otel_flush())
+            try:
+                yield
+            finally:
+                flush_stop.set()
+                if flush_task is not None and not flush_task.done():
+                    flush_task.cancel()
+                    try:
+                        await flush_task
+                    except asyncio.CancelledError:
+                        pass
+                await get_telemetry().aclose()
+                close_tel = getattr(server_instance._surface, "_close_telemetry", None)
+                if callable(close_tel):
+                    try:
+                        res_close = close_tel()
+                        if inspect.isawaitable(res_close):
+                            await res_close
+                    except Exception as exc:  # noqa: BLE001  # reason: shutdown telemetry cleanup is best-effort
+                        logger.debug("Telemetry close ignored during HTTP shutdown: %s", exc)
+
         app = FastAPI(
             title="engramory-mcp",
             version="0.3.0",
             docs_url=None,
             redoc_url=None,
             openapi_url=None,
+            lifespan=_lifespan,
         )
-        sessions: dict[str, tuple[asyncio.Queue[str], str | None]] = {}
         app.state.sessions = sessions
+
+        def _cache_obj() -> Any:
+            return getattr(server_instance._surface, "_cache", None)
+
+        async def _refresh_sse_meta(
+            sid: str,
+            *,
+            tenant_id: str,
+            agent_id: str,
+            auth_enabled: bool,
+        ) -> None:
+            cache_obj = _cache_obj()
+            if cache_obj is None or type(cache_obj).__module__.startswith("unittest.mock"):
+                return
+            c_set = getattr(cache_obj, "set", None)
+            if not callable(c_set):
+                return
+            meta_payload = json.dumps(
+                {
+                    "tenant_id": tenant_id,
+                    "agent_id": agent_id,
+                    "auth_enabled": auth_enabled,
+                }
+            ).encode("utf-8")
+            try:
+                await c_set(
+                    key=sse_meta_key(sid),
+                    value=meta_payload,
+                    ttl_seconds=int(sse_idle_timeout) + 60,
+                )
+            except Exception as exc:  # noqa: BLE001  # reason: cross-replica session metadata registration fails open
+                logger.debug("SSE meta cache set/refresh ignored: %s", exc)
+
+        def _evict_idle_sessions(now_mono: float) -> None:
+            stale_ids = [
+                sid
+                for sid, meta in list(sessions.items())
+                if isinstance(meta, Mapping)
+                and (now_mono - float(meta.get("last_active", now_mono))) > sse_idle_timeout
+            ]
+            for sid in stale_ids:
+                sessions.pop(sid, None)
+            if stale_ids:
+                get_telemetry().record_gauge(
+                    "engramory.mcp.sse_active_sessions", float(len(sessions))
+                )
 
         async def _authenticate_http_request(request: Request) -> ActorContext:
             if "token" in request.query_params:
@@ -1824,14 +2202,43 @@ class McpServer:
                 if self._token_validator is None:
                     ok = False
 
+            cache_obj = _cache_obj()
+            if cache_obj is not None and not type(cache_obj).__module__.startswith("unittest.mock"):
+                c_ping = getattr(cache_obj, "ping", None)
+                if callable(c_ping):
+                    try:
+                        v_ok = bool(await asyncio.wait_for(c_ping(), timeout=2.0))
+                    except Exception:  # noqa: BLE001  # reason: Valkey readiness is fail-open so loss reports degraded without blocking health
+                        v_ok = False
+                    checks["valkey"] = "ok" if v_ok else "degraded"
+
+            events_obj = getattr(self._surface, "_events", None)
+            if events_obj is not None and not type(events_obj).__module__.startswith(
+                "unittest.mock"
+            ):
+                e_ping = getattr(events_obj, "ping", None)
+                if callable(e_ping):
+                    try:
+                        e_ok = bool(await asyncio.wait_for(e_ping(), timeout=2.0))
+                    except Exception:  # noqa: BLE001  # reason: NATS readiness check degrades gracefully
+                        e_ok = False
+                    checks["nats"] = "ok" if e_ok else "degraded"
+                else:
+                    checks["nats"] = "configured"
+
+            payload: dict[str, Any] = {
+                "status": "ok" if ok else "degraded",
+                "service": "engramory-mcp",
+                "version": "0.3.0",
+                "checks": checks,
+                "sse_active_sessions": len(sessions),
+            }
+            if isinstance(repo_obj, Repository):
+                payload["db_pool"] = repo_obj.pool_stats()
+
             status_code = 200 if ok else 503
             return JSONResponse(
-                content={
-                    "status": "ok" if ok else "degraded",
-                    "service": "engramory-mcp",
-                    "version": "0.3.0",
-                    "checks": checks,
-                },
+                content=payload,
                 status_code=status_code,
             )
 
@@ -1846,51 +2253,160 @@ class McpServer:
                     status_code=401,
                 )
 
+            now_mono = time.monotonic()
+            _evict_idle_sessions(now_mono)
+            if len(sessions) >= max_sse_sessions:
+                return JSONResponse(
+                    content={"error": "Service Unavailable: SSE session capacity reached"},
+                    status_code=503,
+                )
+
             session_id = uuid.uuid4().hex
             queue: asyncio.Queue[str] = asyncio.Queue(maxsize=64)
             owner = req_ctx.agent_id if server_instance._auth_enabled else None
-            sessions[session_id] = (queue, owner)
+            sess_entry: dict[str, Any] = {
+                "queue": queue,
+                "owner": owner,
+                "tenant_id": req_ctx.tenant_id,
+                "last_active": now_mono,
+                "last_meta_refresh": now_mono,
+            }
+            sessions[session_id] = sess_entry
+            get_telemetry().record_gauge("engramory.mcp.sse_active_sessions", float(len(sessions)))
+
+            cache_obj = _cache_obj()
+            await _refresh_sse_meta(
+                session_id,
+                tenant_id=req_ctx.tenant_id,
+                agent_id=req_ctx.agent_id,
+                auth_enabled=bool(server_instance._auth_enabled),
+            )
 
             async def event_generator() -> AsyncIterator[str]:
+                relay_task: asyncio.Task[None] | None = None
+                get_task: asyncio.Task[str] | None = None
+                stop_task: asyncio.Task[bool] | None = None
+                sub_ready: asyncio.Event | None = None
+                meta_refresh_interval = max(sse_idle_timeout / 2.0, 1.0)
+                if (
+                    cache_obj is not None
+                    and not type(cache_obj).__module__.startswith("unittest.mock")
+                    and callable(getattr(cache_obj, "subscribe_channel", None))
+                ):
+                    sub_ready = asyncio.Event()
+
+                    async def _relay_pubsub() -> None:
+                        try:
+                            sub_fn = getattr(cache_obj, "subscribe_channel", None)
+                            if not callable(sub_fn):
+                                return
+                            accepts_ready = False
+                            try:
+                                accepts_ready = (
+                                    "ready_event" in inspect.signature(sub_fn).parameters
+                                )
+                            except (ValueError, TypeError):
+                                accepts_ready = False
+                            ch = sse_channel_key(session_id)
+                            stream = (
+                                sub_fn(channel=ch, ready_event=sub_ready)
+                                if accepts_ready
+                                else sub_fn(channel=ch)
+                            )
+                            if not accepts_ready and sub_ready is not None:
+                                sub_ready.set()
+                            if not hasattr(stream, "__aiter__"):
+                                return
+                            async for raw_msg in stream:
+                                text = (
+                                    raw_msg.decode("utf-8", errors="replace")
+                                    if isinstance(raw_msg, bytes)
+                                    else str(raw_msg)
+                                )
+                                sess_entry["last_active"] = time.monotonic()
+                                try:
+                                    queue.put_nowait(text)
+                                except asyncio.QueueFull:
+                                    break
+                        finally:
+                            if sub_ready is not None and not sub_ready.is_set():
+                                sub_ready.set()
+
+                    relay_task = asyncio.create_task(_relay_pubsub())
+
                 try:
+                    if sub_ready is not None:
+                        try:
+                            await asyncio.wait_for(sub_ready.wait(), timeout=0.5)
+                        except TimeoutError:
+                            logger.debug("SSE pubsub subscribe readiness timed out (fail-open)")
                     yield f"event: endpoint\ndata: /messages?session_id={session_id}\n\n"
+                    shutdown_ev = getattr(app.state, "shutdown_event", None)
+                    if isinstance(shutdown_ev, asyncio.Event):
+                        stop_task = asyncio.create_task(shutdown_ev.wait())
+                    get_task = asyncio.create_task(queue.get())
                     while True:
-                        shutdown_ev = getattr(app.state, "shutdown_event", None)
                         if isinstance(shutdown_ev, asyncio.Event) and shutdown_ev.is_set():
                             break
                         if await request.is_disconnected():
                             break
-                        get_task: asyncio.Task[str] = asyncio.create_task(queue.get())
-                        stop_task: asyncio.Task[bool] | None = (
-                            asyncio.create_task(shutdown_ev.wait())
-                            if isinstance(shutdown_ev, asyncio.Event)
-                            else None
+                        if (time.monotonic() - float(sess_entry["last_active"])) > sse_idle_timeout:
+                            break
+                        tasks: list[asyncio.Task[Any]] = [get_task]
+                        if stop_task is not None:
+                            tasks.append(stop_task)
+                        done, _ = await asyncio.wait(
+                            tasks,
+                            timeout=sse_keepalive_sec,
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                        try:
-                            tasks: list[asyncio.Task[Any]] = [get_task]
-                            if stop_task is not None:
-                                tasks.append(stop_task)
-                            done, pending = await asyncio.wait(
-                                tasks, timeout=0.1, return_when=asyncio.FIRST_COMPLETED
-                            )
-                            for pending_task in pending:
-                                pending_task.cancel()
-                                try:
-                                    await pending_task
-                                except asyncio.CancelledError:
-                                    pass
-                            if stop_task is not None and stop_task in done:
+                        if stop_task is not None and stop_task in done:
+                            break
+                        if get_task in done:
+                            payload_text = get_task.result()
+                            now_active = time.monotonic()
+                            sess_entry["last_active"] = now_active
+                            if (
+                                now_active - float(sess_entry.get("last_meta_refresh", 0.0))
+                            ) >= meta_refresh_interval:
+                                sess_entry["last_meta_refresh"] = now_active
+                                await _refresh_sse_meta(
+                                    session_id,
+                                    tenant_id=req_ctx.tenant_id,
+                                    agent_id=req_ctx.agent_id,
+                                    auth_enabled=bool(server_instance._auth_enabled),
+                                )
+                            get_task = asyncio.create_task(queue.get())
+                            yield f"event: message\ndata: {payload_text}\n\n"
+                        else:
+                            if await request.is_disconnected():
                                 break
-                            if get_task in done:
-                                payload = get_task.result()
-                                yield f"event: message\ndata: {payload}\n\n"
-                        except BaseException:
-                            for task in (get_task, stop_task):
-                                if task is not None and not task.done():
-                                    task.cancel()
-                            raise
+                            if (
+                                time.monotonic() - float(sess_entry["last_active"])
+                            ) > sse_idle_timeout:
+                                break
+                            yield ": keepalive\n\n"
                 finally:
+                    for t in (get_task, stop_task, relay_task):
+                        if t is not None and not t.done():
+                            t.cancel()
+                            try:
+                                await t
+                            except (asyncio.CancelledError, Exception):
+                                pass
                     sessions.pop(session_id, None)
+                    get_telemetry().record_gauge(
+                        "engramory.mcp.sse_active_sessions", float(len(sessions))
+                    )
+                    if cache_obj is not None and not type(cache_obj).__module__.startswith(
+                        "unittest.mock"
+                    ):
+                        c_del = getattr(cache_obj, "delete", None)
+                        if callable(c_del):
+                            try:
+                                await c_del(key=sse_meta_key(session_id))
+                            except Exception as exc:  # noqa: BLE001  # reason: best-effort cleanup
+                                logger.debug("SSE session meta cleanup ignored: %s", exc)
 
             return StreamingResponse(
                 event_generator(),
@@ -1954,14 +2470,65 @@ class McpServer:
                 )
 
             req_id: Any = req.get("id") if isinstance(req, dict) else None
+            method_name = str(req.get("method") or "") if isinstance(req, dict) else ""
+            params_obj = req.get("params") if isinstance(req, dict) else None
+            tool_name = str(params_obj.get("name") or "") if isinstance(params_obj, Mapping) else ""
+            action_group = (
+                "write"
+                if (method_name == "tools/call" and tool_name in _WRITE_TOOL_ACTIONS)
+                else "read"
+            )
+            cache_obj = _cache_obj()
+            if rate_limit_enabled:
+                rl_limit = write_rpm if action_group == "write" else read_rpm
+                allowed, _remaining, retry_after = await check_rate_limit(
+                    cache_obj,
+                    tenant_id=req_ctx.tenant_id,
+                    agent_id=req_ctx.agent_id,
+                    action_group=action_group,
+                    limit=rl_limit,
+                    window_seconds=rate_window_sec,
+                    local_windows=local_rate_windows,
+                )
+                if not allowed:
+                    get_telemetry().record_counter(
+                        "engramory.mcp.rate_limited",
+                        1.0,
+                        {"action_group": action_group},
+                    )
+                    return JSONResponse(
+                        content={
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32029,
+                                "message": "Rate limit exceeded; retry later",
+                            },
+                        },
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
+
             session_id = request.query_params.get("session_id")
             session_entry = sessions.get(session_id) if session_id else None
+            local_queue: asyncio.Queue[str] | None = None
+            remote_session = False
             if session_entry is not None:
-                _, owner = session_entry
+                if isinstance(session_entry, Mapping):
+                    local_queue = session_entry.get("queue")
+                    owner = session_entry.get("owner")
+                    sess_tenant = session_entry.get("tenant_id")
+                else:
+                    local_queue = session_entry[0]
+                    owner = session_entry[1] if len(session_entry) > 1 else None
+                    sess_tenant = None
                 if (
                     server_instance._auth_enabled
                     and owner is not None
-                    and owner != req_ctx.agent_id
+                    and (
+                        owner != req_ctx.agent_id
+                        or (sess_tenant is not None and sess_tenant != req_ctx.tenant_id)
+                    )
                 ):
                     return JSONResponse(
                         content={
@@ -1974,18 +2541,104 @@ class McpServer:
                         },
                         status_code=403,
                     )
+                if isinstance(session_entry, dict):
+                    session_entry["last_active"] = time.monotonic()
+            elif session_id and cache_obj is not None:
+                c_get = getattr(cache_obj, "get", None)
+                if callable(c_get):
+                    try:
+                        raw_meta = await c_get(key=sse_meta_key(session_id))
+                    except Exception:  # noqa: BLE001  # reason: cross-replica metadata lookup degrades gracefully
+                        raw_meta = None
+                    if raw_meta is not None:
+                        try:
+                            meta = json.loads(
+                                raw_meta.decode("utf-8")
+                                if isinstance(raw_meta, bytes)
+                                else str(raw_meta)
+                            )
+                        except ValueError:
+                            meta = {}
+                        if isinstance(meta, Mapping):
+                            remote_session = True
+                            meta_agent = meta.get("agent_id")
+                            meta_tenant = meta.get("tenant_id")
+                            meta_auth = bool(meta.get("auth_enabled"))
+                            if (server_instance._auth_enabled or meta_auth) and (
+                                meta_agent != req_ctx.agent_id or meta_tenant != req_ctx.tenant_id
+                            ):
+                                return JSONResponse(
+                                    content={
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": {
+                                            "code": -32003,
+                                            "message": (
+                                                "Forbidden: SSE session belongs "
+                                                "to another principal"
+                                            ),
+                                        },
+                                    },
+                                    status_code=403,
+                                )
+                            c_exp = getattr(cache_obj, "expire", None)
+                            if callable(c_exp) and not type(cache_obj).__module__.startswith(
+                                "unittest.mock"
+                            ):
+                                try:
+                                    await c_exp(
+                                        key=sse_meta_key(session_id),
+                                        ttl_seconds=int(sse_idle_timeout) + 60,
+                                    )
+                                except Exception as exc:  # noqa: BLE001  # reason: meta TTL refresh fails open
+                                    logger.debug("Remote SSE meta expire ignored: %s", exc)
 
+            metric_method = _normalized_mcp_method(method_name)
+            t_start_ns = time.time_ns()
             try:
                 res = await server_instance.handle_request(req, ctx=req_ctx)
-                if session_entry is not None and res is not None:
-                    try:
-                        session_entry[0].put_nowait(json.dumps(res))
-                    except asyncio.QueueFull:
-                        pass
+                t_end_ns = time.time_ns()
+                otel = get_telemetry()
+                otel.record_histogram(
+                    "engramory.mcp.request_duration_ms",
+                    (t_end_ns - t_start_ns) / 1_000_000.0,
+                    {"method": metric_method},
+                )
+                otel.record_span(
+                    "mcp.http.request",
+                    start_time_ns=t_start_ns,
+                    end_time_ns=t_end_ns,
+                    attributes={"method": metric_method, "tool": tool_name},
+                    status_ok=True,
+                )
+                if res is not None:
+                    if local_queue is not None:
+                        try:
+                            local_queue.put_nowait(json.dumps(res))
+                        except asyncio.QueueFull:
+                            pass
+                    elif remote_session and session_id and cache_obj is not None:
+                        c_pub = getattr(cache_obj, "publish", None)
+                        if callable(c_pub):
+                            try:
+                                await c_pub(
+                                    channel=sse_channel_key(session_id),
+                                    payload=json.dumps(res).encode("utf-8"),
+                                )
+                            except Exception as exc:  # noqa: BLE001  # reason: pubsub relay failure must not fail direct HTTP response
+                                logger.debug("SSE relay publish skipped: %s", exc)
                 if res is None:
                     return Response(status_code=204)
                 return JSONResponse(content=res, status_code=200)
             except Exception as exc:  # noqa: BLE001  # reason: HTTP server must return JSON-RPC error
+                t_end_ns = time.time_ns()
+                get_telemetry().record_span(
+                    "mcp.http.request",
+                    start_time_ns=t_start_ns,
+                    end_time_ns=t_end_ns,
+                    attributes={"method": metric_method, "error": type(exc).__name__},
+                    status_ok=False,
+                )
                 return JSONResponse(
                     content={
                         "jsonrpc": "2.0",

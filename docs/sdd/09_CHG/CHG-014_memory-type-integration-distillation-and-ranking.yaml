@@ -1,0 +1,231 @@
+# CHG-014_memory-type-integration-distillation-and-ranking.yaml — PLAN-027 Phase 1 Memory Type Integration, Distillation Routing, Ranking & Index Hygiene (TASK-1 / pc-task-1451)
+
+document_control:
+  project_name: platform-engramory
+  document_id: CHG-014
+  version: '1.0'
+  status: Completed
+  author: Antigravity + Operator
+  created_date: '2026-12-06'
+  last_updated: '2026-12-06'
+  framework_version: 0.96.25
+  revision_history:
+  - version: '1.0'
+    date: '2026-12-06'
+    author: Antigravity + Operator
+    description: PLAN-027 Phase 1 (TASK-1 / pc-task-1451) SDD2C change record covering memory-type integration, config-driven Infiro distillation routing, composite relevance ranking, consolidation lineage fixes, and Migration 0014.
+id: CHG-014
+doc_id: CHG-014
+chg_id: CHG-014
+status: Completed
+title: "Memory Type Integration, Infiro Distillation Routing, Composite Ranking & Migration 0014 (PLAN-027 TASK-1 / pc-task-1451)"
+classification:
+  type: Type-F
+  weight: C2
+  flow: SDD2C
+metadata:
+  document_type: chg-document
+  layer: 9
+  purpose: governance
+  last_updated: '2026-12-06'
+  change_level:
+    value: C2
+  change_source:
+    value: sdd
+change_control:
+  chg_id: CHG-014
+  status: Completed
+  flow: sdd_to_code
+  flow_code: SDD2C
+  change_level: C2
+  change_source: sdd
+  entry_gate: GATE-SPEC
+  semver_impact: minor
+  version_action: bump
+  author: Antigravity + Operator
+  date_proposed: '2026-12-06T11:00:00'
+  date_approved: '2026-12-06T11:00:00'
+  date_implemented: '2026-12-06'
+  supersedes:
+  - docs/archive/CHG-014/SPEC-01_access_surface_v1.5.yaml
+  - docs/archive/CHG-014/SPEC-02_memory_store_v1.2.yaml
+  - docs/archive/CHG-014/SPEC-03_retrieval_graph_v1.1.yaml
+  - docs/archive/CHG-014/SPEC-04_distillation_engine_v1.3.yaml
+decision:
+  decision_id: DEC-CHG-014
+  title: "Integrate Episodic/Semantic/Procedural Memory Types End-to-End with Config-Driven Infiro Distillation, Weighted Composite Ranking, Safe Consolidation Lineage & Migration 0014"
+  status: Ratified
+  context: "PLAN-027 audit found 5 coupled Phase-1 gaps: (G2/G3) MemoryHit omitted memory_type/relevance_score/confidence, memory_search lacked memory_types filtering, and MemoryCore.forget discarded superseded_by while no atomic memory_supersede endpoint existed; (G5/G9) reflect() hardcoded 'reflect-v1' as the LiteLLM model name and double-wrote embeddings into PgVectorAdapter; (G6) get_memories ignored confidence, source_trust, and type-differentiated recency decay; (G8) consolidate_memories omitted type and brain_variant in PARTITION BY and inverted Memory.supersedes onto losers; (G10/G11/G12) memories lacked a composite (tenant_id, agent_id, provenance->>'episode_id') index and live variant uniqueness, and schema lacked memory_usage_stats and distillation_leases."
+  choice: "Execute PLAN-027 TASK-1 (pc-task-1451) under SDD2C (C2): archive SPEC-01..04 into docs/archive/CHG-014/ and update SPEC-01..04 + IPLAN-00_index; add reversible Migration 0014 + down-SQL with lock_timeout='5s', backfill-before-FORCE-RLS, dual PUBLIC+engramory_worker policies, and grants; decouple distiller_tag='reflect-v1' from ENGRAMORY_DISTILLER_MODEL/ENGRAMORY_CHAT_MODEL/'chat' routing, strip JSON code fences, and skip redundant PgVectorAdapter upsert; add get_memories_scored() with confidence/source_trust/type-differentiated recency decay; fix consolidate_memories PARTITION BY + provenance['superseded_by_winner']; add supersede_memory(), memory_supersede, memory_types filter, type_hint, and backward-compatible MemoryHit fields across AccessSurface, Authz, MCP, and CLI."
+  consequences: "Agents can query and filter episodic, semantic, and procedural memories with true relevance + confidence metadata, atomically supersede memories without lineage inversion, run background distillation against any configured Infiro route, and rely on indexed episode deduplication and RLS-hardened telemetry/lease tables."
+  alternatives_considered:
+  - option: Keep hardcoded reflect-v1 model name or split memory types into separate PostgreSQL tables
+    rationale_rejected: Hardcoded reflect-v1 fails on Infiro routes and blocks model switching; splitting tables breaks shared partial indexes, RLS, and hybrid vector/lexical ranking across memory types.
+change_description:
+  what: "Implement PLAN-027 Phase 1 across db/migrations/0014*, docs/, src/engramory/, and tests/."
+  why: "Close PLAN-027 P0 memory-type integration, distillation routing, retrieval ranking, consolidation lineage, and database index/table readiness gaps (pc-task-1451)."
+  trigger: "Operator approval of PLAN-027 and execution of TASK-1 (pc-task-1451)."
+impact_assessment:
+  affected_layers:
+  - layer: SPEC
+    artifacts:
+    - SPEC-01
+    - SPEC-02
+    - SPEC-03
+    - SPEC-04
+    impact: Updated public AccessSurface/MCP/CLI signatures, MemoryHit/MemoryStore contracts, hybrid ranking formula, Migration 0014 invariants, and Infiro distillation/consolidation behavior.
+  - layer: IPLAN
+    artifacts:
+    - IPLAN-00
+    - IPLAN-14
+    impact: Registered IPLAN-14 in IPLAN-00_index.yaml and defined SLICE-14 execution/rollback DAG.
+  cascade_direction: downstream
+  risk_level: Medium
+justification: "Implements PLAN-027 Phase 1 (pc-task-1451) cleanly before Phase 2 Valkey cache work."
+scope:
+  in_scope:
+  - "PLAN-027 TASK-1 (pc-task-1451) SDD specs, Migration 0014 + down-SQL, distillation/LiteLLM routing, repository ranking/consolidation/supersede, AccessSurface/Authz/MCP/CLI extensions, docs sync, and unit + PG18 integration tests"
+  out_of_scope:
+  - "Phase 2 Valkey cache & httpx connection pooling (pc-task-1452)"
+  - "Phase 3 GraphRAG/worker leases/async telemetry (pc-task-1453)"
+  - "Phase 4 24x7 production hardening (pc-task-1454) and Phase 5 Stage EaC (pc-task-1455)"
+  files_to_touch: &id001
+  - db/migrations/0014_episode_index_and_usage_stats.sql
+  - db/migrations/down/0014_episode_index_and_usage_stats.sql
+  - docs/ARCHITECTURE.md
+  - docs/CORES.md
+  - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
+  - docs/sdd/08_IPLAN/IPLAN-14_memory-type-integration-distillation-and-ranking.swf.yaml
+  - docs/sdd/09_CHG/CHG-014_memory-type-integration-distillation-and-ranking.yaml
+  - docs/sdd/graph/SLICE-14_memory-type-integration-distillation-and-ranking.graph.yaml
+  - src/engramory/access/authz.py
+  - src/engramory/access/surface.py
+  - src/engramory/adapters/dev/llm_litellm.py
+  - src/engramory/cli.py
+  - src/engramory/core/memory.py
+  - src/engramory/core/repository.py
+  - src/engramory/mcp/server.py
+  - src/engramory/workers/distillation.py
+  - tests/integration/test_plan027_phase1.py
+  - tests/security/test_failclosed.py
+  - tests/test_migrations.py
+  - tests/unit/test_plan027_phase1_unit.py
+implementation:
+  steps:
+  - step: "Archived SPEC-01..04 pre-edit snapshots to docs/archive/CHG-014/ and updated SPEC-01..04 in pre-req PR #11 (pc-task-1488 at 7ef888e)"
+    phase: documentation_sync
+    artifact: SPEC-01, SPEC-02, SPEC-03, SPEC-04 (committed on base 7ef888e)
+    archive_path: docs/archive/CHG-014/
+    current_version: '1.5'
+    new_version: '1.6'
+    status: Completed
+  - step: Create IPLAN-14 and SLICE-14 and register IPLAN-14 in IPLAN-00_index.yaml
+    phase: iplan_creation
+    artifact: IPLAN-14
+    status: Completed
+  - step: Synchronize docs/ARCHITECTURE.md, docs/CORES.md, and manifest status on completion
+    phase: documentation_sync
+    artifact: IPLAN-00_index and docs/
+    status: Completed
+  artifacts_modified:
+  - id: IPLAN-14
+    file: docs/sdd/08_IPLAN/IPLAN-14_memory-type-integration-distillation-and-ranking.swf.yaml
+    change_type: created
+  rollback_steps:
+  - step: Reset feature/pc-task-1451-plan027-phase1-impl to 7ef888e
+    phase: rollback
+    artifact: codebase
+verification:
+  pre_implementation_validation:
+  - description: Verify CHG-014, IPLAN-14, and SLICE-14 3-way parity before code edits
+    command: uv --project ${AIOPS_HARNESS_ROOT:-../aiops-harness} run aiops-harness iplan verify --chg-path docs/sdd/09_CHG/CHG-014_memory-type-integration-distillation-and-ranking.yaml --swf-path docs/sdd/08_IPLAN/IPLAN-14_memory-type-integration-distillation-and-ranking.swf.yaml --slice-path docs/sdd/graph/SLICE-14_memory-type-integration-distillation-and-ranking.graph.yaml
+  post_implementation_validation:
+  - description: Full quality, unit+real-DB integration (>=85% coverage), SDD graph invariants, docs lint/drift, and task ci gates
+    command: task doctor && task check && task sdd:check && task ci
+  exit_criteria:
+    all_tests_pass: true
+    no_regressions: true
+    zero_security_downgrade: true
+gate_approval:
+  gate: GATE-SPEC
+  approved: true
+  approver: Operator (PLAN-027 execution authorization 2026-12-06; pc-task-1451)
+  role: Judge (C2)
+  approval_date: '2026-12-06'
+  evidence: Operator approved PLAN-027 ("approved, continue") with pc-task-1451 CheckedOut on Stage Paperclip.
+  approved_scope_files: *id001
+rollback_plan:
+  strategy: branch-reset
+  steps:
+  - git reset --hard 7ef888e && uv sync --locked
+  estimated_effort: 2m
+emergency_change:
+  emergency_id: null
+  incident_severity: null
+  fix_deployed: null
+  post_mortem_due: null
+  post_mortem_completed: false
+  post_hoc_gate: null
+glossary:
+  terms:
+  - term: Type-Differentiated Recency Decay
+    definition: Retrieval scoring term applying stronger temporal decay to episodic memories than to durable semantic facts and procedural playbooks while elevating confidence and human/tool source_trust priors.
+  - term: Config-Driven Infiro Distiller Routing
+    definition: Resolving the LLM distillation model dynamically via brain_config, ENGRAMORY_DISTILLER_MODEL, ENGRAMORY_CHAT_MODEL, or 'chat' while keeping 'reflect-v1' strictly as the provenance['distiller'] tag.
+creation_checklist:
+  checks:
+  - id: 1
+    check: Read every file you reference
+    status: Pass
+  - id: 2
+    check: Verify the architectural claim
+    status: Pass
+  - id: 3
+    check: Check existing struct/type signatures
+    status: Pass
+  - id: 4
+    check: Check existing INSERT/SELECT queries
+    status: Pass
+  - id: 5
+    check: Cross-reference upstream requirements
+    status: Pass
+  - id: 6
+    check: Check for existing handlers/webhooks
+    status: Pass
+  - id: 7
+    check: Couple dependent issues
+    status: Pass
+  - id: 8
+    check: Add automated test specifications
+    status: Pass
+  - id: 9
+    check: Document rollback strategy
+    status: Pass
+  - id: 10
+    check: Verify archive paths
+    status: Pass
+  - id: 11
+    check: Verify supersedes list
+    status: Pass
+  - id: 12
+    check: Verify version bumps
+    status: Pass
+  - id: 13
+    check: SDD-first implementation order
+    status: Pass
+  - id: 14
+    check: 'CHG scope: governance, not implementation plan'
+    status: Pass
+  - id: 15
+    check: Mandatory formal decision block
+    status: Pass
+validation:
+  document_structure:
+  - id_match: Verified CHG-014 matches filename
+  decision_block:
+  - decision_present: Verified DEC-CHG-014 present
+  scope:
+  - governance_only: Verified only sdd_lifecycle, iplan_creation, and documentation_sync steps present
+diff:
+  diff_stat: "PLAN-027 TASK-1 (CHG-014 / pc-task-1451)"
+  breaking_changes: false
