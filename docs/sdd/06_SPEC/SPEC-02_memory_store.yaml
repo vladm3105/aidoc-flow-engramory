@@ -15,9 +15,9 @@ title: "Knowledge & Memory Store"
 
 document_control:
   status: Draft
-  version: "1.2"
+  version: "1.4"
   date_created: "2026-06-22T00:00:00"
-  last_updated: "2026-11-21T00:00:00"
+  last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
   component: "MemoryStore"
   tdd_ready_score: "[Pending]/100"
@@ -49,9 +49,19 @@ interfaces:
       errors: ["StoreUnavailable"]
     - name: "get_memories"
       type: "async function"
-      signature: "async def get_memories(scope: Scope, query_vec: Vector, k: int) -> list[Memory]"
-      description: "Return top-k distilled memories within scope (advisory-only excluded by default)."
-      errors: ["StoreUnavailable"]
+      signature: "async def get_memories(scope: Scope, query_vec: Vector, k: int, memory_types: Sequence[str] | None = None) -> list[Memory]"
+      description: "Return top-k distilled memories within scope ordered by composite relevance (vector + lexical + confidence + source_trust + type-differentiated recency decay)."
+      errors: ["ValidationError", "StoreUnavailable"]
+    - name: "get_memories_scored"
+      type: "async function"
+      signature: "async def get_memories_scored(scope: Scope, query_vec: Vector, k: int, memory_types: Sequence[str] | None = None) -> list[tuple[Memory, float]]"
+      description: "Return top-k distilled memories paired with computed composite relevance_score in [0, 1+]."
+      errors: ["ValidationError", "StoreUnavailable"]
+    - name: "supersede_memory"
+      type: "async function"
+      signature: "async def supersede_memory(old_memory_id: MemoryId, new_memory: Memory, *, embedding: Sequence[float] | None = None) -> MemoryId"
+      description: "Transactionally insert new_memory carrying supersedes=old_memory_id and soft-retire old_memory_id within tenant/caller scope."
+      errors: ["AuthzError", "KeyError", "ValidationError", "StoreUnavailable"]
     - name: "upsert_memory"
       type: "async function"
       signature: "async def upsert_memory(m: Memory) -> MemoryId"
@@ -62,6 +72,16 @@ interfaces:
       signature: "async def upsert_kb_section(s: KBSection) -> SectionId"
       description: "Insert/update a knowledge-base section with citation anchors."
       errors: ["StoreUnavailable"]
+    - name: "prune_retention_batch"
+      type: "async function"
+      signature: "async def prune_retention_batch(*, tenant_id=None, episode_retention_days=90, retrieval_retention_days=90, superseded_retention_days=180, learning_health_lookback_days=30, batch_limit=1000) -> dict[str, int]"
+      description: "Bounded FK-safe retention pruning across fully-reflected episodes (multi-variant & learning_health aware), unrated memory_retrievals, and superseded memories while preserving active durable rows and audit_records."
+      errors: ["StoreUnavailable"]
+    - name: "pool_stats"
+      type: "function"
+      signature: "def pool_stats() -> dict[str, int]"
+      description: "Non-blocking inspection of current-loop psycopg_pool statistics."
+      errors: []
 
 data_models:
   models:
@@ -142,6 +162,8 @@ behavior:
     - { rule: "Postgres connections set transaction-scoped app.tenant_id via _conn(tenant_id=...) and FORCE ROW LEVEL SECURITY across all 14 canonical tables; v_ambient_memory_active uses security_invoker = true; chunk ingestion uses parameterized binary INSERT (no COPY FROM under RLS)", source: "@ears: EARS.01.03.e020" }
     - { rule: "kb_runbook_steps enforces composite PK (tenant_id, doc_id, step_uid) where step_uid == f'{doc_id}#{step_id}' (migration 0011)", source: "@ears: EARS.01.03.e020" }
     - { rule: "Migration 0012 tracks CAS project ownership via kb_blob_projects (with RLS backfill and alias lookup), rescopes uq_episodes_event_id to (tenant_id, coalesce(project_id, ''), agent_id, event_id), clears stale kb_section embeddings on text updates, coalesces episode brain_variant in get_unreflected_episodes, and wires ts_lex + domain_id filtering in get_memories", source: "@ears: EARS.01.03.e020" }
+    - { rule: "Migration 0014 adds idx_memories_tenant_agent_episode_id and live unique partial index uq_memories_episode_variant on (tenant_id, agent_id, episode_id, brain_variant), plus FORCE RLS dual-policy tables memory_usage_stats (retrieval telemetry) and distillation_leases (worker concurrency fencing)", source: "@ears: EARS.01.03.e020" }
+    - { rule: "Migration 0015 adds idx_memories_tenant_superseded_valid_to and idx_memory_retrievals_tenant_retrieved_at and updates memories.supersedes FK (fk_memories_supersedes) to ON DELETE SET NULL for bounded worker retention sweeps", source: "@ears: EARS.01.03.e020" }
   state_transitions:
     - { from: "Episode", to: "Memory", trigger: "distillation reflection pass", source: "@bdd: BDD.01.03.d400" }
     - { from: "Memory", to: "Superseded", trigger: "correction (valid_to set, supersedes link)", source: "@bdd: BDD.01.03.a700" }

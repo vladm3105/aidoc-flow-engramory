@@ -27,6 +27,7 @@ from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout
 
 from engramory.core.models import (
     AUTONOMY_TIERS,
+    MEMORY_TYPES,
     AgentProfile,
     Episode,
     GraphEntity,
@@ -38,6 +39,24 @@ from engramory.core.models import (
     ValidationError,
     thaw_mapping,
 )
+
+
+def normalize_memory_types(memory_types: Sequence[str] | None) -> tuple[str, ...] | None:
+    """Validate optional memory_types filter sequence against canonical MEMORY_TYPES."""
+    if memory_types is None:
+        return None
+    if isinstance(memory_types, str | bytes):
+        raise ValidationError("memory_types must be a sequence of memory type names, not str/bytes")
+    cleaned = [str(t).strip().lower() for t in memory_types if str(t).strip()]
+    if not cleaned:
+        raise ValidationError("memory_types filter cannot be empty when specified")
+    invalid = [t for t in cleaned if t not in MEMORY_TYPES]
+    if invalid:
+        raise ValidationError(
+            f"Unsupported memory_types {invalid!r}; expected subset of {sorted(MEMORY_TYPES)}"
+        )
+    return tuple(dict.fromkeys(cleaned))
+
 
 # memory_retrievals.feedback CHECK domain (migration 0003) — enforced here so a
 # bad outcome fails before it reaches Postgres.
@@ -260,7 +279,7 @@ def _graph_relation_conflict_where() -> str:
 
 
 def _graph_node_visibility_where(alias: str) -> str:
-    """Strict tenant/project/domain/scope filter for graph nodes at every hop (C3)."""
+    """Strict tenant/project/domain/scope/agent filter for graph nodes at every hop (C3)."""
     return f"""(
         (
             %(project_id)s::text IS NULL
@@ -285,6 +304,10 @@ def _graph_node_visibility_where(alias: str) -> str:
             %(project_id)s::text IS NOT NULL
             AND {alias}.properties->>'project_id' = %(project_id)s
         )
+    )
+    AND (
+        COALESCE({alias}.properties->>'scope', '') <> 'agent'
+        OR (%(agent_id)s::text IS NOT NULL AND {alias}.properties->>'agent_id' = %(agent_id)s)
     )"""
 
 
@@ -501,6 +524,26 @@ class Repository:
         if pool is not None:
             await pool.close()
 
+    def pool_stats(self) -> dict[str, int]:
+        """Return non-blocking connection pool metrics for the current running loop, if any."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return {}
+        pool = self._pools.get(loop)
+        if pool is None or getattr(pool, "closed", False):
+            return {}
+        get_stats = getattr(pool, "get_stats", None)
+        if not callable(get_stats):
+            return {}
+        try:
+            raw = get_stats()
+            if isinstance(raw, Mapping):
+                return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float))}
+        except Exception as exc:  # noqa: BLE001  # reason: pool telemetry inspection is best-effort
+            logger.debug("Pool stats unavailable: %s", exc)
+        return {}
+
     @asynccontextmanager
     async def _conn(
         self,
@@ -715,6 +758,8 @@ class Repository:
         memory_id: str,
         *,
         tenant_id: str,
+        superseded_by: str | None = None,
+        reason: str | None = None,
         caller_agent_id: str | None = None,
         caller_project_id: str | None = None,
         caller_domain_id: str | None = None,
@@ -724,9 +769,36 @@ class Repository:
 
         Content and provenance are retained, never deleted. Tenant & ownership guarded;
         KeyError when id is missing/foreign/retired; PermissionError on scope mismatch.
+        Optional ``superseded_by`` is validated within ``tenant_id`` and stored in
+        ``provenance['superseded_by']`` without inverting ``Memory.supersedes``.
         """
+        sup_id = superseded_by.strip() if isinstance(superseded_by, str) else None
+        if superseded_by is not None:
+            if not sup_id or sup_id == memory_id:
+                raise ValidationError(
+                    "superseded_by must reference a distinct replacement memory_id"
+                )
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+
         async with self._conn(tenant_id=tenant_id) as conn:
             async with conn.transaction():
+                if sup_id is not None:
+                    try:
+                        sup_row = await (
+                            await conn.execute(
+                                """
+                                SELECT id FROM memories
+                                WHERE id = %(superseded_by)s AND tenant_id = %(tenant_id)s
+                                """,
+                                {"superseded_by": sup_id, "tenant_id": tenant_id},
+                            )
+                        ).fetchone()
+                    except psycopg.DataError as exc:
+                        raise ValidationError(f"Invalid superseded_by id: {sup_id!r}") from exc
+                    if sup_row is None:
+                        raise ValidationError(
+                            f"superseded_by target {sup_id!r} not found in tenant"
+                        )
                 if allowed_scopes is not None:
                     row = await (
                         await conn.execute(
@@ -777,13 +849,211 @@ class Repository:
                 cur = await conn.execute(
                     """
                     UPDATE memories
-                    SET valid_to = now(), status = 'superseded'
+                    SET valid_to = now(),
+                        status = 'superseded',
+                        provenance = CASE
+                            WHEN %(superseded_by)s::text IS NOT NULL
+                                 AND %(reason)s::text IS NOT NULL THEN
+                                jsonb_set(
+                                    jsonb_set(
+                                        COALESCE(provenance, '{}'::jsonb),
+                                        '{superseded_by}',
+                                        to_jsonb(%(superseded_by)s::text),
+                                        true
+                                    ),
+                                    '{retire_reason}',
+                                    to_jsonb(%(reason)s::text),
+                                    true
+                                )
+                            WHEN %(superseded_by)s::text IS NOT NULL THEN
+                                jsonb_set(
+                                    COALESCE(provenance, '{}'::jsonb),
+                                    '{superseded_by}',
+                                    to_jsonb(%(superseded_by)s::text),
+                                    true
+                                )
+                            WHEN %(reason)s::text IS NOT NULL THEN
+                                jsonb_set(
+                                    COALESCE(provenance, '{}'::jsonb),
+                                    '{retire_reason}',
+                                    to_jsonb(%(reason)s::text),
+                                    true
+                                )
+                            ELSE provenance
+                        END
                     WHERE id = %(id)s AND tenant_id = %(tenant_id)s AND valid_to IS NULL
                     """,
-                    {"id": memory_id, "tenant_id": tenant_id},
+                    {
+                        "id": memory_id,
+                        "tenant_id": tenant_id,
+                        "superseded_by": sup_id,
+                        "reason": clean_reason,
+                    },
                 )
                 if cur.rowcount != 1:
                     raise KeyError(memory_id)
+
+    async def supersede_memory(
+        self,
+        old_memory_id: str,
+        new_memory: Memory,
+        *,
+        tenant_id: str,
+        embedding: Sequence[float] | None = None,
+        reason: str | None = None,
+        caller_agent_id: str | None = None,
+        caller_project_id: str | None = None,
+        caller_domain_id: str | None = None,
+        allowed_scopes: Sequence[str] | None = None,
+    ) -> str:
+        """Insert ``new_memory`` (``supersedes=old_memory_id``) and retire old row atomically."""
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+        async with self._conn(tenant_id=tenant_id) as conn:
+            async with conn.transaction():
+                row = await (
+                    await conn.execute(
+                        """
+                        SELECT tenant_id, agent_id, project_id, domain_id, scope, valid_to
+                        FROM memories
+                        WHERE id = %(id)s AND tenant_id = %(tenant_id)s
+                        FOR UPDATE
+                        """,
+                        {"id": old_memory_id, "tenant_id": tenant_id},
+                    )
+                ).fetchone()
+                if row is None or row["valid_to"] is not None:
+                    raise KeyError(old_memory_id)
+                mem_scope = str(row["scope"])
+                if mem_scope == "agent" and caller_agent_id and row["agent_id"] != caller_agent_id:
+                    raise PermissionError(
+                        "supersede_memory denied: private agent memory belongs to another agent"
+                    )
+                if allowed_scopes is not None:
+                    granted = set(allowed_scopes)
+                    if mem_scope not in granted:
+                        raise PermissionError(
+                            f"supersede_memory denied: scope {mem_scope!r} not in caller scopes"
+                        )
+                    if (
+                        mem_scope == "project"
+                        and caller_project_id
+                        and "space" not in granted
+                        and "domain" not in granted
+                        and row["project_id"] != caller_project_id
+                    ):
+                        raise PermissionError(
+                            "supersede_memory denied: memory belongs to another project"
+                        )
+                    if (
+                        mem_scope == "domain"
+                        and caller_domain_id is not None
+                        and "space" not in granted
+                        and row["domain_id"] != caller_domain_id
+                    ):
+                        raise PermissionError(
+                            "supersede_memory denied: memory belongs to another domain"
+                        )
+
+                # Retire old_memory_id first under the FOR UPDATE lock so live partial
+                # unique indexes (e.g. uq_memories_episode_variant) do not collide when
+                # replacement provenance retains episode_id and brain_variant.
+                retire_cur = await conn.execute(
+                    """
+                    UPDATE memories
+                    SET valid_to = now(),
+                        status = 'superseded'
+                    WHERE id = %(old_id)s AND tenant_id = %(tenant_id)s AND valid_to IS NULL
+                    """,
+                    {"old_id": old_memory_id, "tenant_id": tenant_id},
+                )
+                if retire_cur.rowcount != 1:
+                    raise KeyError(old_memory_id)
+
+                new_prov = thaw_mapping(new_memory.provenance)
+                new_prov["supersedes"] = old_memory_id
+                if clean_reason is not None:
+                    new_prov["supersede_reason"] = clean_reason
+                replacement = Memory(
+                    content_raw=new_memory.content_raw,
+                    summary=new_memory.summary,
+                    type=new_memory.type,
+                    embedding_model=new_memory.embedding_model,
+                    embedding_dims=new_memory.embedding_dims,
+                    provenance=new_prov,
+                    confidence=new_memory.confidence,
+                    status=new_memory.status,
+                    source_trust=new_memory.source_trust,
+                    agent_id=new_memory.agent_id,
+                    project_id=new_memory.project_id,
+                    domain_id=new_memory.domain_id,
+                    tenant_id=tenant_id,
+                    scope=new_memory.scope,
+                    supersedes=old_memory_id,
+                )
+                params = _memory_params(replacement)
+                params["embedding"] = (
+                    vector_literal(embedding)
+                    if embedding is not None and len(embedding) == 1536
+                    else None
+                )
+                ins_row = await (
+                    await conn.execute(
+                        """
+                        INSERT INTO memories
+                            (agent_id, project_id, domain_id, tenant_id, scope, type,
+                             content_raw, summary, embedding_model, embedding_dims,
+                             embedding, provenance, confidence, status, source_trust, supersedes)
+                        VALUES (%(agent_id)s, %(project_id)s, %(domain_id)s, %(tenant_id)s,
+                                %(scope)s, %(type)s, %(content_raw)s, %(summary)s,
+                                %(embedding_model)s, %(embedding_dims)s,
+                                CASE
+                                    WHEN %(embedding)s::text IS NOT NULL THEN %(embedding)s::vector
+                                    ELSE NULL
+                                END,
+                                %(provenance)s, %(confidence)s, %(status)s,
+                                %(source_trust)s, %(supersedes)s)
+                        RETURNING id
+                        """,
+                        params,
+                    )
+                ).fetchone()
+                if ins_row is None:
+                    raise RuntimeError("INSERT INTO memories during supersede did not return id")
+                new_id = str(ins_row["id"])
+                await conn.execute(
+                    """
+                    UPDATE memories
+                    SET provenance = CASE
+                        WHEN %(reason)s::text IS NOT NULL THEN
+                            jsonb_set(
+                                jsonb_set(
+                                    COALESCE(provenance, '{}'::jsonb),
+                                    '{retire_reason}',
+                                    to_jsonb(%(reason)s::text),
+                                    true
+                                ),
+                                '{superseded_by}',
+                                to_jsonb(%(new_id)s::text),
+                                true
+                            )
+                        ELSE
+                            jsonb_set(
+                                COALESCE(provenance, '{}'::jsonb),
+                                '{superseded_by}',
+                                to_jsonb(%(new_id)s::text),
+                                true
+                            )
+                    END
+                    WHERE id = %(old_id)s AND tenant_id = %(tenant_id)s
+                    """,
+                    {
+                        "old_id": old_memory_id,
+                        "tenant_id": tenant_id,
+                        "new_id": new_id,
+                        "reason": clean_reason,
+                    },
+                )
+                return new_id
 
     async def record_feedback(
         self,
@@ -804,6 +1074,10 @@ class Repository:
         if retrieval_id.startswith("kb-ret:"):
             raise ValidationError(
                 "record_feedback requires an L2 memory retrieval_id, not a kb_section hit"
+            )
+        if retrieval_id.startswith("ep-ret:"):
+            raise ValidationError(
+                "record_feedback requires an L2 memory retrieval_id, not an L1 episode hit"
             )
         async with self._conn(tenant_id=tenant_id) as conn:
             async with conn.transaction():
@@ -1264,6 +1538,91 @@ class Repository:
                 for row in rows
             ]
 
+    async def get_recent_unreflected_episodes(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        project_id: str | None = None,
+        domain_id: str | None = None,
+        scopes: Sequence[str] | None = None,
+        brain_variant: str | None = None,
+        specialization: str | None = None,
+        session_id: str | None = None,
+        limit: int = 20,
+    ) -> list[Episode]:
+        """Cold-cache fallback: recent unreflected episodes newest-first within scope."""
+        eff_scopes = list(scopes) if scopes is not None else None
+        eff_variant = brain_variant.strip() if brain_variant and brain_variant.strip() else None
+        eff_spec = specialization.strip() if specialization and specialization.strip() else None
+        eff_session = session_id.strip() if session_id and session_id.strip() else None
+        eff_limit = max(1, min(int(limit), 100))
+        async with self._conn(tenant_id=tenant_id) as conn:
+            rows = await (
+                await conn.execute(
+                    """
+                    SELECT id, agent_id, project_id, domain_id, tenant_id, kind,
+                           content_raw, metadata
+                    FROM episodes e
+                    WHERE e.tenant_id = %(tenant_id)s
+                      AND e.agent_id = %(agent_id)s
+                      AND (%(project_id)s::text IS NULL OR e.project_id = %(project_id)s::text)
+                      AND (%(domain_id)s::text IS NULL OR e.domain_id = %(domain_id)s::text)
+                      AND (
+                          %(scopes)s::text[] IS NULL
+                          OR coalesce(NULLIF(e.metadata->>'scope', ''), 'agent')
+                             = ANY(%(scopes)s::text[])
+                      )
+                      AND (
+                          %(brain_variant)s::text IS NULL
+                          OR NULLIF(btrim(e.metadata->>'brain_variant'), '')
+                             = %(brain_variant)s::text
+                      )
+                      AND (
+                          %(specialization)s::text IS NULL
+                          OR coalesce(e.metadata->'specializations', '[]'::jsonb)
+                             @> jsonb_build_array(%(specialization)s::text)
+                      )
+                      AND (
+                          %(session_id)s::text IS NULL
+                          OR NULLIF(e.metadata->>'session_id', '') = %(session_id)s::text
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memories m
+                          WHERE m.tenant_id = e.tenant_id
+                            AND m.agent_id = e.agent_id
+                            AND m.provenance->>'episode_id' = e.id::text
+                      )
+                    ORDER BY e.ts DESC, e.id DESC
+                    LIMIT %(limit)s
+                    """,
+                    {
+                        "tenant_id": tenant_id,
+                        "agent_id": agent_id,
+                        "project_id": project_id,
+                        "domain_id": domain_id,
+                        "scopes": eff_scopes,
+                        "brain_variant": eff_variant,
+                        "specialization": eff_spec,
+                        "session_id": eff_session,
+                        "limit": eff_limit,
+                    },
+                )
+            ).fetchall()
+            return [
+                Episode(
+                    agent_id=row["agent_id"],
+                    content_raw=row["content_raw"],
+                    project_id=row["project_id"],
+                    domain_id=row["domain_id"],
+                    tenant_id=row["tenant_id"],
+                    kind=row["kind"],
+                    metadata=row["metadata"] or {},
+                    id=str(row["id"]),
+                )
+                for row in rows
+            ]
+
     async def get_active_agents_with_unreflected_episodes(
         self, *, tenant_id: str | None = None, brain_variant: str = "default"
     ) -> list[tuple[str, str]]:
@@ -1300,7 +1659,7 @@ class Repository:
             ).fetchall()
             return [(str(row["tenant_id"]), str(row["agent_id"])) for row in rows]
 
-    async def get_memories(
+    async def get_memories_scored(
         self,
         *,
         tenant_id: str,
@@ -1313,19 +1672,18 @@ class Repository:
         scopes: Sequence[str] | None = None,
         brain_variant: str | None = None,
         specialization: str | None = None,
+        memory_types: Sequence[str] | None = None,
         include_quarantined: bool = False,
         min_confidence: float | None = None,
-    ) -> list[Memory]:
-        """Visible, live, active memories per the ADR-07 ladder.
+    ) -> list[tuple[Memory, float]]:
+        """Visible, live, active memories paired with computed composite relevance scores.
 
-        ``scopes`` restricts visibility to the granted ladder levels; None
-        means the full ladder (repo-level tooling — the access surface always
-        passes the caller's granted subset).
-
-        Ranked by cosine similarity to ``query_vec`` when given (with fallback
-        lexical/substring boost for ``query``), by recency otherwise.
+        Combines pgvector cosine similarity, lexical/substring rank, confidence,
+        source_trust prior (human > tool > agent), and type-differentiated recency
+        decay (episodic 14d scale vs semantic/procedural 365d durable protection).
         """
         _visibility_sql(scopes)
+        norm_types = normalize_memory_types(memory_types)
         levels = tuple(scopes) if scopes is not None else tuple(_SCOPE_CLAUSES)
         has_qv = query_vec is not None and len(query_vec) == 1536
         clean_q = query.strip() if query and query.strip() else None
@@ -1347,6 +1705,7 @@ class Repository:
             "q_like": f"%{_escape_ilike(clean_q)}%" if clean_q is not None else None,
             "brain_variant": brain_variant,
             "specialization": specialization,
+            "memory_types": list(norm_types) if norm_types is not None else None,
             "include_quarantined": include_quarantined,
             "min_confidence": min_confidence,
         }
@@ -1357,13 +1716,75 @@ class Repository:
                     SELECT id, agent_id, project_id, domain_id, tenant_id, scope, type,
                            content_raw, summary, embedding_model, embedding_dims,
                            provenance, confidence, status, source_trust,
-                           valid_from, valid_to, supersedes
+                           valid_from, valid_to, supersedes,
+                           (
+                             CASE
+                               WHEN %(qv)s::text IS NOT NULL AND embedding IS NOT NULL
+                                 THEN (1.0 / (1.0 + GREATEST(0.0, (embedding <=> %(qv)s::vector))))
+                               ELSE 0.0
+                             END
+                             + CASE
+                                 WHEN %(q_text)s::text IS NOT NULL THEN (
+                                   LEAST(
+                                       1.0,
+                                       ts_rank_cd(
+                                           COALESCE(ts_lex, to_tsvector('english', '')),
+                                           websearch_to_tsquery('english', %(q_text)s)
+                                       )
+                                   )
+                                   + CASE
+                                       WHEN (
+                                           content_raw ILIKE %(q_like)s ESCAPE '\\'
+                                           OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
+                                       )
+                                         THEN 0.25
+                                       ELSE 0.0
+                                     END
+                                 )
+                                 ELSE 0.0
+                               END
+                             + (0.15 * LEAST(1.0, GREATEST(0.0, COALESCE(confidence, 0.5))))
+                             + (
+                                 CASE source_trust
+                                   WHEN 'human' THEN 0.12
+                                   WHEN 'tool' THEN 0.06
+                                   ELSE 0.0
+                                 END
+                               )
+                             + (
+                                 CASE type
+                                   WHEN 'episodic' THEN
+                                     0.10 * EXP(
+                                         -GREATEST(
+                                             0.0,
+                                             EXTRACT(
+                                                 EPOCH FROM (now() - COALESCE(valid_from, now()))
+                                             ) / 86400.0
+                                         ) / 14.0
+                                     )
+                                   ELSE
+                                     0.10 * EXP(
+                                         -GREATEST(
+                                             0.0,
+                                             EXTRACT(
+                                                 EPOCH FROM (now() - COALESCE(valid_from, now()))
+                                             ) / 86400.0
+                                         ) / 365.0
+                                     )
+                                     + 0.05 * LEAST(1.0, GREATEST(0.0, COALESCE(confidence, 0.5)))
+                                 END
+                               )
+                           )::double precision AS relevance_score
                     FROM memories
                     WHERE tenant_id = %(tenant_id)s
                       AND valid_to IS NULL
                       AND (
                           status = 'active'
                           OR (%(include_quarantined)s AND status = 'quarantined')
+                      )
+                      AND (
+                          %(memory_types)s::text[] IS NULL
+                          OR type = ANY(%(memory_types)s::text[])
                       )
                       AND (
                           %(min_confidence)s::double precision IS NULL
@@ -1407,41 +1828,54 @@ class Repository:
                           )
                           OR (%(inc_space)s AND scope = 'space')
                       )
-                    ORDER BY
-                      (
-                        CASE
-                          WHEN %(qv)s::text IS NOT NULL AND embedding IS NOT NULL
-                            THEN (1.0 / (1.0 + GREATEST(0.0, (embedding <=> %(qv)s::vector))))
-                          ELSE 0.0
-                        END
-                        + CASE
-                            WHEN %(q_text)s::text IS NOT NULL THEN (
-                              LEAST(
-                                  1.0,
-                                  ts_rank_cd(
-                                      COALESCE(ts_lex, to_tsvector('english', '')),
-                                      websearch_to_tsquery('english', %(q_text)s)
-                                  )
-                              )
-                              + CASE
-                                  WHEN (
-                                      content_raw ILIKE %(q_like)s ESCAPE '\\'
-                                      OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
-                                  )
-                                    THEN 0.25
-                                  ELSE 0.0
-                                END
-                            )
-                            ELSE 0.0
-                          END
-                      ) DESC,
-                      valid_from DESC
+                    ORDER BY relevance_score DESC, valid_from DESC
                     LIMIT %(k)s
                     """,
                     params,
                 )
             ).fetchall()
-            return [_hydrate_memory(row) for row in rows]
+            scored: list[tuple[Memory, float]] = []
+            for row in rows:
+                mem = _hydrate_memory(row)
+                raw_score = row.get("relevance_score")
+                score = float(raw_score) if raw_score is not None else float(mem.confidence)
+                scored.append((mem, score))
+            return scored
+
+    async def get_memories(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str | None = None,
+        project_id: str | None = None,
+        domain_id: str | None = None,
+        k: int = 8,
+        query: str | None = None,
+        query_vec: Sequence[float] | None = None,
+        scopes: Sequence[str] | None = None,
+        brain_variant: str | None = None,
+        specialization: str | None = None,
+        memory_types: Sequence[str] | None = None,
+        include_quarantined: bool = False,
+        min_confidence: float | None = None,
+    ) -> list[Memory]:
+        """Visible, live, active memories per the ADR-07 ladder (scored composite order)."""
+        scored = await self.get_memories_scored(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            project_id=project_id,
+            domain_id=domain_id,
+            k=k,
+            query=query,
+            query_vec=query_vec,
+            scopes=scopes,
+            brain_variant=brain_variant,
+            specialization=specialization,
+            memory_types=memory_types,
+            include_quarantined=include_quarantined,
+            min_confidence=min_confidence,
+        )
+        return [mem for mem, _ in scored]
 
     async def find_existing_promoted_memory(
         self,
@@ -2504,7 +2938,7 @@ class Repository:
                 SELECT id FROM graph_entities
                 WHERE tenant_id = %(tenant_id)s
                   AND properties->>'project_id' = %(project_id)s
-                  AND entity_type NOT IN ('DOCUMENT', 'SECTION', 'MEDIA_BLOB', 'CONCEPT')
+                  AND entity_type NOT IN ('DOCUMENT', 'SECTION', 'MEDIA_BLOB', 'CONCEPT', 'MEMORY')
                   AND NOT id = ANY(%(active_ids)s::text[])
                 """
                 cur = await conn.execute(
@@ -2645,6 +3079,7 @@ class Repository:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
     ) -> Sequence[Mapping[str, Any]]:
         """Return bidirectional neighbor nodes reachable from `id` within `depth` hops."""
         safe_depth = max(1, min(depth, 6))
@@ -2743,6 +3178,7 @@ class Repository:
                         "rel": rel,
                         "project_id": project_id,
                         "domain_id": domain_id,
+                        "agent_id": agent_id,
                         "has_scope_filter": allowed_scopes is not None,
                         **scope_flags,
                         "max_depth": safe_depth,
@@ -2760,6 +3196,8 @@ class Repository:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
+        exclude_memory: bool = True,
     ) -> Sequence[Mapping[str, Any]]:
         """Return upstream ancestor nodes reachable from `id` (directed out-edges src -> dst)."""
         safe_depth = max(1, min(depth, 10))
@@ -2789,6 +3227,13 @@ class Repository:
                               ON dst_e.tenant_id = r.tenant_id AND dst_e.id = r.dst_id
                             WHERE r.tenant_id = %(tenant_id)s
                               AND (r.src_id = %(id)s OR r.src_id = %(prefixed_id)s)
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      src_e.entity_type <> 'MEMORY'
+                                      AND dst_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {src_vis}
                               AND {dst_vis}
                               AND {edge_vis}
@@ -2803,6 +3248,13 @@ class Repository:
                             WHERE r.tenant_id = %(tenant_id)s
                               AND l.depth < %(max_depth)s
                               AND NOT (r.dst_id = ANY(l.path))
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      mid_e.entity_type <> 'MEMORY'
+                                      AND nxt_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {mid_vis}
                               AND {nxt_vis}
                               AND {edge_vis}
@@ -2811,6 +3263,7 @@ class Repository:
                         FROM lineage l
                         JOIN graph_entities e ON e.tenant_id = %(tenant_id)s AND e.id = l.dst_id
                         WHERE e.id <> %(id)s AND e.id <> %(prefixed_id)s
+                          AND (%(exclude_memory)s::boolean IS FALSE OR e.entity_type <> 'MEMORY')
                           AND {end_vis}
                         ORDER BY e.id ASC
                         """,
@@ -2827,6 +3280,8 @@ class Repository:
                         "prefixed_id": prefixed_id,
                         "project_id": project_id,
                         "domain_id": domain_id,
+                        "agent_id": agent_id,
+                        "exclude_memory": exclude_memory,
                         "has_scope_filter": allowed_scopes is not None,
                         **scope_flags,
                         "max_depth": safe_depth,
@@ -2844,6 +3299,8 @@ class Repository:
         project_id: str | None = None,
         domain_id: str | None = None,
         allowed_scopes: Sequence[str] | None = None,
+        agent_id: str | None = None,
+        exclude_memory: bool = True,
     ) -> Sequence[Mapping[str, Any]]:
         """Return downstream descendant nodes reachable from `id` (directed in-edges dst <- src)."""
         safe_depth = max(1, min(depth, 10))
@@ -2873,6 +3330,13 @@ class Repository:
                               ON dst_e.tenant_id = r.tenant_id AND dst_e.id = r.dst_id
                             WHERE r.tenant_id = %(tenant_id)s
                               AND (r.dst_id = %(id)s OR r.dst_id = %(prefixed_id)s)
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      src_e.entity_type <> 'MEMORY'
+                                      AND dst_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {src_vis}
                               AND {dst_vis}
                               AND {edge_vis}
@@ -2887,6 +3351,13 @@ class Repository:
                             WHERE r.tenant_id = %(tenant_id)s
                               AND b.depth < %(max_depth)s
                               AND NOT (r.src_id = ANY(b.path))
+                              AND (
+                                  %(exclude_memory)s::boolean IS FALSE
+                                  OR (
+                                      mid_e.entity_type <> 'MEMORY'
+                                      AND nxt_e.entity_type <> 'MEMORY'
+                                  )
+                              )
                               AND {mid_vis}
                               AND {nxt_vis}
                               AND {edge_vis}
@@ -2895,6 +3366,7 @@ class Repository:
                         FROM blast b
                         JOIN graph_entities e ON e.tenant_id = %(tenant_id)s AND e.id = b.src_id
                         WHERE e.id <> %(id)s AND e.id <> %(prefixed_id)s
+                          AND (%(exclude_memory)s::boolean IS FALSE OR e.entity_type <> 'MEMORY')
                           AND {end_vis}
                         ORDER BY e.id ASC
                         """,
@@ -2911,6 +3383,8 @@ class Repository:
                         "prefixed_id": prefixed_id,
                         "project_id": project_id,
                         "domain_id": domain_id,
+                        "agent_id": agent_id,
+                        "exclude_memory": exclude_memory,
                         "has_scope_filter": allowed_scopes is not None,
                         **scope_flags,
                         "max_depth": safe_depth,
@@ -3287,8 +3761,21 @@ class Repository:
         min_age_days: int = 30,
     ) -> dict[str, Any]:
         """Soft-merge duplicate memories and expire stale low-confidence rows in one transaction."""
+        lock_key = (
+            f"consolidate:{tenant_id}:{agent_id or ''}:{project_id or ''}:"
+            f"{domain_id or ''}:{scope or ''}"
+        )
         async with self._conn(tenant_id=tenant_id) as conn:
             async with conn.transaction():
+                lock_row = await (
+                    await conn.execute(
+                        "SELECT pg_try_advisory_xact_lock("
+                        "hashtextextended(%(lock_key)s, 0)) AS locked",
+                        {"lock_key": lock_key},
+                    )
+                ).fetchone()
+                if lock_row is not None and "locked" in lock_row and not bool(lock_row["locked"]):
+                    return {"merged": 0, "expired": 0, "skipped_locked": True}
                 cur_merge = await conn.execute(
                     """
                     WITH ranked AS (
@@ -3296,12 +3783,16 @@ class Repository:
                                FIRST_VALUE(id) OVER (
                                    PARTITION BY scope, coalesce(agent_id, ''),
                                                 coalesce(project_id, ''), coalesce(domain_id, ''),
+                                                type,
+                                                coalesce(provenance->>'brain_variant', 'default'),
                                                 lower(btrim(coalesce(summary, content_raw)))
                                    ORDER BY confidence DESC, valid_from DESC, id DESC
                                ) AS winner_id,
                                ROW_NUMBER() OVER (
                                    PARTITION BY scope, coalesce(agent_id, ''),
                                                 coalesce(project_id, ''), coalesce(domain_id, ''),
+                                                type,
+                                                coalesce(provenance->>'brain_variant', 'default'),
                                                 lower(btrim(coalesce(summary, content_raw)))
                                    ORDER BY confidence DESC, valid_from DESC, id DESC
                                ) AS rn
@@ -3317,7 +3808,12 @@ class Repository:
                     UPDATE memories m
                     SET valid_to = now(),
                         status = 'superseded',
-                        supersedes = COALESCE(m.supersedes, r.winner_id)
+                        provenance = jsonb_set(
+                            COALESCE(m.provenance, '{}'::jsonb),
+                            '{superseded_by_winner}',
+                            to_jsonb(r.winner_id::text),
+                            true
+                        )
                     FROM ranked r
                     WHERE m.id = r.id
                       AND m.tenant_id = %(tenant_id)s
@@ -3458,6 +3954,257 @@ class Repository:
                         )
                     created_ids.append(mem_id)
         return created_ids
+
+    async def acquire_distillation_lease(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        owner_id: str,
+        ttl_seconds: int = 120,
+    ) -> bool:
+        """Acquire or renew a short-TTL per-(tenant, agent) lease in public.distillation_leases."""
+        ttl = max(1, int(ttl_seconds))
+        async with self._conn(tenant_id=tenant_id) as conn:
+            row = await (
+                await conn.execute(
+                    """
+                    INSERT INTO public.distillation_leases
+                        (tenant_id, agent_id, owner_id, expires_at)
+                    VALUES (
+                        %(tenant_id)s,
+                        %(agent_id)s,
+                        %(owner_id)s,
+                        now() + make_interval(secs => %(ttl)s)
+                    )
+                    ON CONFLICT (tenant_id, agent_id)
+                    DO UPDATE SET
+                        owner_id = EXCLUDED.owner_id,
+                        expires_at = EXCLUDED.expires_at
+                    WHERE public.distillation_leases.expires_at <= now()
+                       OR public.distillation_leases.owner_id = EXCLUDED.owner_id
+                    RETURNING owner_id
+                    """,
+                    {
+                        "tenant_id": tenant_id,
+                        "agent_id": agent_id,
+                        "owner_id": owner_id,
+                        "ttl": ttl,
+                    },
+                )
+            ).fetchone()
+            return row is not None and str(row.get("owner_id") or "") == owner_id
+
+    async def release_distillation_lease(
+        self,
+        *,
+        tenant_id: str,
+        agent_id: str,
+        owner_id: str,
+    ) -> None:
+        """Release a per-(tenant, agent) distillation lease if still owned by ``owner_id``."""
+        async with self._conn(tenant_id=tenant_id) as conn:
+            await conn.execute(
+                """
+                DELETE FROM public.distillation_leases
+                WHERE tenant_id = %(tenant_id)s
+                  AND agent_id = %(agent_id)s
+                  AND owner_id = %(owner_id)s
+                """,
+                {"tenant_id": tenant_id, "agent_id": agent_id, "owner_id": owner_id},
+            )
+
+    async def flush_retrieval_batch(
+        self,
+        *,
+        tenant_id: str,
+        records: Sequence[Mapping[str, Any]],
+    ) -> int:
+        """Persist batched retrievals and memory_usage_stats without locking memories."""
+        if not records:
+            return 0
+        counts: dict[str, int] = {}
+        inserted = 0
+        async with self._conn(tenant_id=tenant_id) as conn:
+            async with conn.transaction():
+                for rec in records:
+                    rid = str(rec["id"])
+                    mid = str(rec["memory_id"])
+                    aid = str(rec["agent_id"])
+                    pid = rec.get("project_id")
+                    cur = await conn.execute(
+                        """
+                        INSERT INTO memory_retrievals
+                            (id, memory_id, tenant_id, agent_id, project_id)
+                        VALUES (
+                            %(id)s::uuid, %(memory_id)s::uuid, %(tenant_id)s,
+                            %(agent_id)s, %(project_id)s
+                        )
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        {
+                            "id": rid,
+                            "memory_id": mid,
+                            "tenant_id": tenant_id,
+                            "agent_id": aid,
+                            "project_id": pid,
+                        },
+                    )
+                    rc = int(cur.rowcount or 0)
+                    if rc == 1:
+                        inserted += 1
+                        counts[mid] = counts.get(mid, 0) + 1
+                if counts:
+                    for mid, cnt in sorted(counts.items()):
+                        await conn.execute(
+                            """
+                            INSERT INTO public.memory_usage_stats
+                                (tenant_id, memory_id, retrieval_count, last_retrieved_at)
+                            VALUES (%(tenant_id)s, %(memory_id)s::uuid, %(cnt)s, now())
+                            ON CONFLICT (tenant_id, memory_id)
+                            DO UPDATE SET
+                                retrieval_count = (
+                                    public.memory_usage_stats.retrieval_count
+                                    + EXCLUDED.retrieval_count
+                                ),
+                                last_retrieved_at = now()
+                            """,
+                            {"tenant_id": tenant_id, "memory_id": mid, "cnt": cnt},
+                        )
+        return inserted
+
+    async def prune_retention_batch(
+        self,
+        *,
+        tenant_id: str | None = None,
+        episode_retention_days: int = 90,
+        retrieval_retention_days: int = 90,
+        superseded_retention_days: int = 180,
+        learning_health_lookback_days: int = 30,
+        batch_limit: int = 1000,
+    ) -> dict[str, int]:
+        """Bounded FK-safe retention pruning across reflected episodes, unrated retrievals,
+        and long-superseded memories without touching audit_records or active durable memory."""
+        ep_days = max(1, int(episode_retention_days), int(learning_health_lookback_days))
+        ret_days = max(1, int(retrieval_retention_days))
+        sup_days = max(1, int(superseded_retention_days))
+        cap = max(1, min(int(batch_limit), 5000))
+        params = {
+            "tenant_id": tenant_id,
+            "ep_days": ep_days,
+            "ret_days": ret_days,
+            "sup_days": sup_days,
+            "batch_limit": cap,
+        }
+        async with self._conn(tenant_id=tenant_id, worker_sweep=(tenant_id is None)) as conn:
+            cur_ep = await conn.execute(
+                """
+                WITH candidate_eps AS (
+                    SELECT e.id
+                    FROM episodes e
+                    LEFT JOIN LATERAL (
+                        SELECT ARRAY(
+                            SELECT DISTINCT val
+                            FROM (
+                                SELECT NULLIF(
+                                    btrim(
+                                        ap.standing_preferences
+                                        #>> '{brain_config,active_brain_variant}'
+                                    ),
+                                    ''
+                                ) AS val
+                                UNION ALL
+                                SELECT jsonb_object_keys(
+                                    CASE
+                                        WHEN jsonb_typeof(
+                                            ap.standing_preferences
+                                            #> '{brain_config,brain_variants}'
+                                        ) = 'object'
+                                        THEN
+                                            ap.standing_preferences
+                                            #> '{brain_config,brain_variants}'
+                                        ELSE '{}'::jsonb
+                                    END
+                                )
+                            ) u
+                            WHERE val IS NOT NULL
+                        ) AS variants
+                        FROM agent_profiles ap
+                        WHERE ap.tenant_id = e.tenant_id AND ap.agent_id = e.agent_id
+                    ) cfg ON true
+                    WHERE (%(tenant_id)s::text IS NULL OR e.tenant_id = %(tenant_id)s)
+                      AND e.ts < now() - make_interval(days => %(ep_days)s)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM unnest(
+                              CASE
+                                  WHEN cfg.variants IS NOT NULL AND cardinality(cfg.variants) > 0
+                                  THEN cfg.variants
+                                  ELSE ARRAY['default']::text[]
+                              END
+                          ) AS req(v)
+                          WHERE NOT EXISTS (
+                              SELECT 1
+                              FROM memories m
+                              WHERE m.tenant_id = e.tenant_id
+                                AND m.agent_id = e.agent_id
+                                AND m.provenance ? 'episode_id'
+                                AND m.provenance->>'episode_id' = e.id::text
+                                AND coalesce(m.provenance->>'brain_variant', 'default') = req.v
+                          )
+                      )
+                    ORDER BY e.ts ASC
+                    LIMIT %(batch_limit)s
+                )
+                DELETE FROM episodes e
+                USING candidate_eps c
+                WHERE e.id = c.id
+                """,
+                params,
+            )
+            cur_ret = await conn.execute(
+                """
+                WITH del_ret AS (
+                    SELECT id
+                    FROM memory_retrievals
+                    WHERE (%(tenant_id)s::text IS NULL OR tenant_id = %(tenant_id)s)
+                      AND feedback IS NULL
+                      AND retrieved_at < now() - make_interval(days => %(ret_days)s)
+                    ORDER BY retrieved_at ASC
+                    LIMIT %(batch_limit)s
+                )
+                DELETE FROM memory_retrievals r
+                USING del_ret d
+                WHERE r.id = d.id
+                """,
+                params,
+            )
+            cur_mem = await conn.execute(
+                """
+                WITH del_mem AS (
+                    SELECT m.id
+                    FROM memories m
+                    WHERE (%(tenant_id)s::text IS NULL OR m.tenant_id = %(tenant_id)s)
+                      AND m.status = 'superseded'
+                      AND m.valid_to IS NOT NULL
+                      AND m.valid_to < now() - make_interval(days => %(sup_days)s)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_retrievals r WHERE r.memory_id = m.id
+                      )
+                    ORDER BY (m.type <> 'episodic'), m.valid_to ASC
+                    LIMIT %(batch_limit)s
+                )
+                DELETE FROM memories m
+                USING del_mem d
+                WHERE m.id = d.id
+                """,
+                params,
+            )
+        return {
+            "episodes_pruned": int(cur_ep.rowcount or 0),
+            "retrievals_pruned": int(cur_ret.rowcount or 0),
+            "memories_pruned": int(cur_mem.rowcount or 0),
+        }
 
 
 def _episode_params(episode: Episode) -> dict[str, Any]:

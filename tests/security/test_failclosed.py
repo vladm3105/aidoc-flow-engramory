@@ -38,12 +38,16 @@ def _down_surface() -> tuple[Repository, AccessSurface]:
 _SURFACE_CALLERS: dict[str, Callable[[AccessSurface, Path], Awaitable[object]]] = {
     "audit_denial": lambda s, _p: s.audit_denial(_CTX, "memory_search", "deny-reason"),
     "memory_search": lambda s, _p: s.memory_search(_CTX, query="anything"),
+    "memory_recent_episodes": lambda s, _p: s.memory_recent_episodes(_CTX),
     "graph_neighbors": lambda s, _p: s.graph_neighbors(_CTX, id="ADR-01"),
     "context_slice": lambda s, _p: s.context_slice(_CTX, task_id="IPLAN-01"),
     "blast_radius": lambda s, _p: s.blast_radius(_CTX, doc_id="ADR-01"),
     "memory_add": lambda s, _p: s.memory_add(_CTX, content="anything", kind="note"),
     "memory_feedback": lambda s, _p: s.memory_feedback(_CTX, "ret-1", "useful"),
     "memory_forget": lambda s, _p: s.memory_forget(_CTX, "mem-1", reason="obsolete"),
+    "memory_supersede": lambda s, _p: s.memory_supersede(
+        _CTX, old_memory_id="mem-1", summary="updated summary", reason="correction"
+    ),
     "agent_profile_get": lambda s, _p: s.agent_profile_get(_CTX),
     "agent_profile_upsert": lambda s, _p: s.agent_profile_upsert(_CTX, display_name="Agent A"),
     "agent_roster_list": lambda s, _p: s.agent_roster_list(_CTX),
@@ -68,6 +72,7 @@ _SURFACE_CALLERS: dict[str, Callable[[AccessSurface, Path], Awaitable[object]]] 
         },
     ),
     "memory_learning_health": lambda s, _p: s.memory_learning_health(_CTX),
+    "memory_distill": lambda s, _p: s.memory_distill(_CTX),
     "knowledge_ingest": lambda s, _p: s.knowledge_ingest(
         _CTX, doc_id="d1", citation="s1", text="hello", evidence_ref="CHG-013"
     ),

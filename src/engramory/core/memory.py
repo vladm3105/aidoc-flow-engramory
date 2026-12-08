@@ -6,10 +6,19 @@ from collections.abc import Mapping, Sequence
 from dataclasses import fields
 from typing import Any
 
-from engramory.core.models import Episode, ValidationError, thaw_value
+from engramory.core.memory_cache import (
+    EMBED_TTL_SECONDS,
+    EMBEDDING_DIMS,
+    bump_epoch,
+    emb_key,
+    pack_embedding_f32,
+    push_l1_episode,
+    unpack_embedding_f32,
+)
+from engramory.core.models import Episode, Memory, ValidationError, thaw_value
 from engramory.core.poisoning_guard import inspect_memory_write
 from engramory.core.repository import Repository
-from engramory.ports import LLMPort, VectorPort
+from engramory.ports import CachePort, LLMPort, VectorPort
 
 
 def _thaw_value(value: Any) -> Any:
@@ -31,12 +40,38 @@ class MemoryCore:
         *,
         llm: LLMPort | None = None,
         vector: VectorPort | None = None,
+        cache: CachePort | None = None,
         default_tenant_id: str = "default",
     ) -> None:
         self._repo = repo
         self._llm = llm
         self._vector = vector
+        self._cache = cache
         self._default_tenant_id = default_tenant_id
+
+    async def _embed_query_cached(self, query: str) -> Sequence[float] | None:
+        if self._llm is None or not query.strip():
+            return None
+        model_name = str(
+            getattr(self._llm, "embed_model", None)
+            or getattr(self._llm, "_default_embed_model", None)
+            or "embed"
+        )
+        ck = emb_key(model_name, EMBEDDING_DIMS, query)
+        if self._cache is not None:
+            cached = unpack_embedding_f32(await self._cache.get(key=ck))
+            if cached is not None:
+                return cached
+        try:
+            vecs = await self._llm.embed(texts=[query])
+            if vecs and len(vecs[0]) == EMBEDDING_DIMS:
+                packed = pack_embedding_f32(vecs[0])
+                if self._cache is not None and packed is not None:
+                    await self._cache.set(key=ck, value=packed, ttl_seconds=EMBED_TTL_SECONDS)
+                return vecs[0]
+        except Exception:  # noqa: S110, BLE001  # reason: lexical search remains functional when embedder is unavailable
+            return None
+        return None
 
     async def add_episode(
         self,
@@ -66,7 +101,10 @@ class MemoryCore:
             kind=kind,
             metadata=dict(metadata or {}),
         )
-        return await self._repo.add_episode(ep)
+        ep_id = await self._repo.add_episode(ep)
+        await push_l1_episode(self._cache, episode_id=ep_id, episode=ep)
+        await bump_epoch(self._cache, tid)
+        return ep_id
 
     async def search(
         self,
@@ -77,6 +115,7 @@ class MemoryCore:
         domain_id: str | None = None,
         tenant_id: str | None = None,
         scope: str = "agent",
+        memory_types: Sequence[str] | None = None,
         k: int = 8,
         include_advisory: bool = False,
         token_budget: int | None = None,
@@ -95,25 +134,21 @@ class MemoryCore:
         else:
             raise ValidationError(f"Unsupported memory search scope: {scope!r}")
 
-        query_vec: Sequence[float] | None = None
-        if self._llm is not None and query.strip():
-            try:
-                vecs = await self._llm.embed(texts=[query])
-                if vecs:
-                    query_vec = vecs[0]
-            except Exception:  # noqa: S110, BLE001  # reason: lexical search remains functional when embedder is unavailable
-                query_vec = None
+        query_vec = await self._embed_query_cached(query)
 
-        rows = await self._repo.get_memories(
-            tenant_id=tid,
-            agent_id=agent_id,
-            project_id=project_id,
-            domain_id=domain_id,
-            k=k,
-            query=query,
-            query_vec=query_vec,
-            scopes=allowed_scopes,
-        )
+        repo_kwargs: dict[str, Any] = {
+            "tenant_id": tid,
+            "agent_id": agent_id,
+            "project_id": project_id,
+            "domain_id": domain_id,
+            "k": k,
+            "query": query,
+            "query_vec": query_vec,
+            "scopes": allowed_scopes,
+        }
+        if memory_types is not None:
+            repo_kwargs["memory_types"] = memory_types
+        rows = await self._repo.get_memories(**repo_kwargs)
         out: list[dict[str, Any]] = []
         used_tokens = 0
         for mem in rows:
@@ -148,6 +183,7 @@ class MemoryCore:
             agent_id=agent_id,
             llm=self._llm,
             vector=self._vector,
+            cache=self._cache,
         )
 
     async def consolidate(
@@ -161,13 +197,15 @@ class MemoryCore:
     ) -> Mapping[str, Any]:
         """Consolidate duplicate and stale memories for `agent_id`."""
         tid = (tenant_id or self._default_tenant_id).strip()
-        return await self._repo.consolidate_memories(
+        res = await self._repo.consolidate_memories(
             tenant_id=tid,
             agent_id=agent_id,
             project_id=project_id,
             domain_id=domain_id,
             scope=scope,
         )
+        await bump_epoch(self._cache, tid)
+        return res
 
     async def feedback(
         self,
@@ -185,6 +223,7 @@ class MemoryCore:
             tenant_id=tid,
             caller_agent_id=agent_id,
         )
+        await bump_epoch(self._cache, tid)
 
     async def forget(
         self,
@@ -196,13 +235,20 @@ class MemoryCore:
         agent_id: str | None = None,
     ) -> None:
         """Soft-retire a memory preserving provenance."""
-        del superseded_by
         tid = (tenant_id or self._default_tenant_id).strip()
+        retire_kwargs: dict[str, Any] = {
+            "tenant_id": tid,
+            "caller_agent_id": agent_id,
+        }
+        if superseded_by is not None:
+            retire_kwargs["superseded_by"] = superseded_by
+        if reason:
+            retire_kwargs["reason"] = reason
         await self._repo.retire_memory(
             memory_id,
-            tenant_id=tid,
-            caller_agent_id=agent_id,
+            **retire_kwargs,
         )
+        await bump_epoch(self._cache, tid)
         if reason:
             await self._repo.record_audit(
                 tenant_id=tid,
@@ -212,6 +258,29 @@ class MemoryCore:
                 allowed=True,
                 reason=f"{memory_id}: {reason}",
             )
+
+    async def supersede(
+        self,
+        *,
+        old_memory_id: str,
+        new_memory: Memory,
+        reason: str | None = None,
+        embedding: Sequence[float] | None = None,
+        tenant_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> str:
+        """Atomically supersede ``old_memory_id`` with ``new_memory``."""
+        tid = (tenant_id or self._default_tenant_id).strip()
+        new_id = await self._repo.supersede_memory(
+            old_memory_id,
+            new_memory,
+            tenant_id=tid,
+            embedding=embedding,
+            reason=reason,
+            caller_agent_id=agent_id,
+        )
+        await bump_epoch(self._cache, tid)
+        return new_id
 
     async def get_profile(
         self,

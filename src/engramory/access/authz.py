@@ -34,9 +34,12 @@ _AGENT_WRITE_CONFINED_ACTIONS = frozenset({"memory_add", "memory_ingest_event"})
 KNOWN_ACTIONS = frozenset(
     {
         "memory_search",
+        "memory_recent_episodes",
         "memory_add",
         "memory_feedback",
         "memory_forget",
+        "memory_supersede",
+        "memory_distill",
         "memory_ingest_event",
         "memory_learning_health",
         "memory_promote",

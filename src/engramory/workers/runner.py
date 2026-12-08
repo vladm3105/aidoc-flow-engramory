@@ -20,14 +20,17 @@ from typing import Any
 
 from engramory.core.experience import EXPERIENCE_EVENT_KINDS, ExperienceEvent
 from engramory.core.models import ValidationError
+from engramory.core.otel import get_telemetry
 from engramory.core.poisoning_guard import MemoryPoisoningError
 from engramory.core.repository import Repository
-from engramory.ports import EventsPort, LLMPort, StoragePort, VectorPort
+from engramory.ports import CachePort, EventsPort, GraphPort, LLMPort, StoragePort, VectorPort
 from engramory.workers.distillation import consolidate, reflect
 
 logger = logging.getLogger("engramory.worker")
 DEFAULT_INTERVAL_SEC = 300
 DEFAULT_EVENTS_TOPIC = "engramory.events.>"
+DEFAULT_WAKE_TOPIC = "engramory.reflect.wake.>"
+DEFAULT_WAKE_DEBOUNCE_SEC = 2.0
 WORKER_DLQ_TOPIC = "engramory.dlq.worker"
 _EVENT_KIND_PREFIXES = frozenset(k.split(".", 1)[0] for k in EXPERIENCE_EVENT_KINDS)
 
@@ -105,7 +108,11 @@ async def run_worker_loop(
     vector: VectorPort | None = None,
     events: EventsPort | None = None,
     storage: StoragePort | None = None,
+    cache: CachePort | None = None,
+    graph: GraphPort | None = None,
     events_topic: str = DEFAULT_EVENTS_TOPIC,
+    wake_topic: str = DEFAULT_WAKE_TOPIC,
+    wake_debounce_sec: float = DEFAULT_WAKE_DEBOUNCE_SEC,
     interval_sec: float | None = None,
     tenant_id: str | None = None,
     heartbeat_path: Path = HEARTBEAT_PATH,
@@ -118,7 +125,47 @@ async def run_worker_loop(
     )
 
     shutdown_event = asyncio.Event()
+    wake_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    async def _wake_listener() -> None:
+        if events is None or not wake_topic:
+            return
+        last_wake_by_target: dict[tuple[str, str], float] = {}
+        try:
+            stream = events.subscribe(topic=wake_topic)
+        except Exception as sub_exc:  # noqa: BLE001  # reason: worker loop continues polling if wake listener fails to attach
+            logger.debug("Reflection wake listener disabled: %s", sub_exc)
+            return
+        try:
+            async for ev in stream:
+                if shutdown_event.is_set():
+                    break
+                ev_tenant = str(ev.get("tenant_id") or tenant_id or "").strip()
+                ev_agent = str(ev.get("agent_id") or "").strip()
+                if tenant_id is not None and ev_tenant and ev_tenant != tenant_id:
+                    continue
+                key = (ev_tenant, ev_agent)
+                now_mono = time.monotonic()
+                prev = last_wake_by_target.get(key)
+                if prev is not None and (now_mono - prev) < max(0.0, float(wake_debounce_sec)):
+                    continue
+                last_wake_by_target[key] = now_mono
+                wake_event.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception as listen_exc:  # noqa: BLE001  # reason: wake listener error must not kill polling fallback
+            logger.debug("Reflection wake listener exited: %s", listen_exc)
+        finally:
+            aclose_fn = getattr(stream, "aclose", None)
+            if callable(aclose_fn):
+                res_aclose = aclose_fn()
+                if inspect.isawaitable(res_aclose):
+                    await res_aclose
+
+    wake_task: asyncio.Task[None] | None = (
+        loop.create_task(_wake_listener()) if events is not None else None
+    )
 
     def _on_shutdown_signal(sig_name: str) -> None:
         logger.info("Received %s signal, stopping background worker gracefully...", sig_name)
@@ -149,10 +196,20 @@ async def run_worker_loop(
             logger.warning("Startup CAS blob reconciliation skipped: %s", rec_exc)
 
     _touch_heartbeat(heartbeat_path)
+    retention_enabled = os.getenv("ENGRAMORY_RETENTION_ENABLED", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    retention_interval = max(1.0, float(os.getenv("ENGRAMORY_RETENTION_INTERVAL_SEC", "3600")))
+    last_retention_mono = -retention_interval
 
     try:
         while not shutdown_event.is_set():
+            wake_event.clear()
             start_time = time.monotonic()
+            start_ns = time.time_ns()
             pass_ok = True
             try:
                 # 0. Drain pending experience events from EventsPort if configured
@@ -226,9 +283,13 @@ async def run_worker_loop(
                             agent_id=aid,
                             llm=llm,
                             vector=vector,
+                            cache=cache,
+                            graph=graph,
                         )
                         total_created += created
-                        await consolidate(repo, tenant_id=tid, agent_id=aid, scope="agent")
+                        await consolidate(
+                            repo, tenant_id=tid, agent_id=aid, scope="agent", cache=cache
+                        )
                         consolidated_tenants.add(tid)
                     except Exception as agent_exc:  # noqa: BLE001  # reason: single-agent failure must not starve remaining tenants
                         logger.warning(
@@ -247,7 +308,7 @@ async def run_worker_loop(
 
                 if tenant_id is not None and tenant_id not in consolidated_tenants:
                     try:
-                        await consolidate(repo, tenant_id=tenant_id)
+                        await consolidate(repo, tenant_id=tenant_id, cache=cache)
                     except Exception as cons_exc:  # noqa: BLE001  # reason: keep worker loop resilient across passes
                         logger.debug("Periodic consolidation skipped: %s", cons_exc)
 
@@ -269,6 +330,75 @@ async def run_worker_loop(
                     except Exception as gc_exc:
                         logger.debug("CAS orphan chunk GC skipped: %s", gc_exc)
 
+                # 1c. Throttled FK-safe database retention sweep (PLAN-027 Phase 4 / G14)
+                now_mono = time.monotonic()
+                has_prune_fn = (
+                    (
+                        isinstance(repo, Repository)
+                        and not type(repo).__module__.startswith("unittest.mock")
+                    )
+                    or "prune_retention_batch" in type(repo).__dict__
+                    or "prune_retention_batch" in getattr(repo, "__dict__", {})
+                )
+                if (
+                    retention_enabled
+                    and has_prune_fn
+                    and (now_mono - last_retention_mono) >= retention_interval
+                ):
+                    try:
+                        prune_stats = await repo.prune_retention_batch(
+                            tenant_id=tenant_id,
+                            episode_retention_days=int(
+                                os.getenv("ENGRAMORY_EPISODE_RETENTION_DAYS", "90")
+                            ),
+                            retrieval_retention_days=int(
+                                os.getenv("ENGRAMORY_RETRIEVAL_RETENTION_DAYS", "90")
+                            ),
+                            superseded_retention_days=int(
+                                os.getenv("ENGRAMORY_SUPERSEDED_RETENTION_DAYS", "180")
+                            ),
+                            learning_health_lookback_days=int(
+                                os.getenv("ENGRAMORY_LEARNING_HEALTH_LOOKBACK_DAYS", "30")
+                            ),
+                            batch_limit=int(os.getenv("ENGRAMORY_RETENTION_BATCH_LIMIT", "1000")),
+                        )
+                        last_retention_mono = time.monotonic()
+                        otel = get_telemetry()
+                        for kind_key, count_val in prune_stats.items():
+                            if count_val > 0:
+                                otel.record_counter(
+                                    "engramory.worker.retention_pruned",
+                                    float(count_val),
+                                    {"table": kind_key},
+                                )
+                    except Exception as ret_exc:  # noqa: BLE001  # reason: retention sweep errors must not abort worker loop
+                        logger.warning("Database retention sweep skipped: %s", ret_exc)
+
+                otel = get_telemetry()
+                pass_ms = (time.monotonic() - start_time) * 1000.0
+                otel.record_histogram("engramory.worker.pass_duration_ms", pass_ms)
+                pool_fn = getattr(repo, "pool_stats", None)
+                if (
+                    isinstance(repo, Repository)
+                    and not type(repo).__module__.startswith("unittest.mock")
+                    and callable(pool_fn)
+                ):
+                    pstats = pool_fn()
+                    if "pool_size" in pstats:
+                        otel.record_gauge("engramory.db.pool_size", float(pstats["pool_size"]))
+                    if "requests_waiting" in pstats:
+                        otel.record_gauge(
+                            "engramory.db.pool_waiting", float(pstats["requests_waiting"])
+                        )
+                otel.record_span(
+                    "engramory.worker.pass",
+                    start_time_ns=start_ns,
+                    end_time_ns=time.time_ns(),
+                    attributes={"tenant_id": tenant_id or "all-active"},
+                    status_ok=True,
+                )
+                await otel.flush()
+
             except Exception as exc:
                 pass_ok = False
                 logger.error("Error during distillation pass: %s", exc, exc_info=True)
@@ -277,29 +407,48 @@ async def run_worker_loop(
                 if pass_ok:
                     _touch_heartbeat(heartbeat_path)
 
-            # 3. Wait for interval or shutdown signal while keeping heartbeat fresh
+            # 3. Wait for interval, wake event, or shutdown signal while keeping heartbeat fresh
             deadline = time.monotonic() + interval
-            while not shutdown_event.is_set():
+            while not shutdown_event.is_set() and not wake_event.is_set():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
+                step_timeout = min(HEARTBEAT_TICK_MAX_SEC, remaining)
+                wait_shutdown = asyncio.create_task(shutdown_event.wait())
+                wait_wake = asyncio.create_task(wake_event.wait())
                 try:
-                    await asyncio.wait_for(
-                        shutdown_event.wait(),
-                        timeout=min(HEARTBEAT_TICK_MAX_SEC, remaining),
+                    done, pending = await asyncio.wait(
+                        (wait_shutdown, wait_wake),
+                        timeout=step_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                except TimeoutError:
-                    if pass_ok:
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if not done and pass_ok:
                         _touch_heartbeat(heartbeat_path)
+                except asyncio.CancelledError:
+                    for t in (wait_shutdown, wait_wake):
+                        if not t.done():
+                            t.cancel()
+                    raise
     finally:
-        for adapter in (events, storage, vector, repo):
-            if adapter is not None and hasattr(adapter, "close"):
+        if wake_task is not None and not wake_task.done():
+            wake_task.cancel()
+            await asyncio.gather(wake_task, return_exceptions=True)
+        for adapter in (cache, graph, llm, events, storage, vector, repo):
+            if adapter is None:
+                continue
+            closer = getattr(adapter, "close", None) or getattr(adapter, "aclose", None)
+            if closer is not None:
                 try:
-                    res = adapter.close()
+                    res = closer()
                     if inspect.isawaitable(res):
                         await res
                 except Exception as exc:  # noqa: BLE001  # reason: cleanup must not mask worker exit
                     logger.debug("Worker adapter close error ignored: %s", exc)
+        await get_telemetry().aclose()
 
     logger.info("Engramory worker shutdown complete.")
 
@@ -311,6 +460,10 @@ def start_daemon(
     vector: VectorPort | None = None,
     events: EventsPort | None = None,
     storage: StoragePort | None = None,
+    cache: CachePort | None = None,
+    graph: GraphPort | None = None,
+    wake_topic: str = DEFAULT_WAKE_TOPIC,
+    wake_debounce_sec: float = DEFAULT_WAKE_DEBOUNCE_SEC,
     interval_sec: float | None = None,
     tenant_id: str | None = None,
 ) -> int:
@@ -328,6 +481,10 @@ def start_daemon(
                 vector=vector,
                 events=events,
                 storage=storage,
+                cache=cache,
+                graph=graph,
+                wake_topic=wake_topic,
+                wake_debounce_sec=wake_debounce_sec,
                 interval_sec=interval_sec,
                 tenant_id=tenant_id,
             )

@@ -15,9 +15,9 @@ title: "Access Surface & Authorization"
 
 document_control:
   status: Approved
-  version: "1.5"
+  version: "1.9"
   date_created: "2026-06-22T00:00:00"
-  last_updated: "2026-11-22T00:00:00"
+  last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
   component: "AccessSurface"
   tdd_ready_score: "98/100"
@@ -49,24 +49,39 @@ interfaces:
   exports:
     - name: "memory_search"
       type: "async function"
-      signature: "async def memory_search(ctx, query, *, scope='agent', tenant_id=None, domain_id=None, brain_variant=None, specialization=None, k=8, token_budget=2000, expand_graph=False, include_knowledge=False) -> list[MemoryHit]"
-      description: "Scoped retrieval of L0 knowledge and L2 distilled memory within @threshold:PRD.01.perf.context_token_budget . Quarantined/superseded rows stay unreachable (EARS.01.03.b800)."
-      errors: ["AuthzError", "StoreUnavailable"]
+      signature: "async def memory_search(ctx, query, *, scope='agent', tenant_id=None, domain_id=None, brain_variant=None, specialization=None, memory_types=None, k=8, token_budget=2000, expand_graph=False, include_knowledge=False, include_recent_l1=True) -> list[MemoryHit]"
+      description: "Scoped retrieval of L0 knowledge, L2 distilled memory, and unreflected L1 working-memory episodes (with PG cold fallback, suppressed when memory_types excludes episodic) within @threshold:PRD.01.perf.context_token_budget . Quarantined/superseded rows stay unreachable (EARS.01.03.b800)."
+      errors: ["AuthzError", "ValidationError", "StoreUnavailable"]
+    - name: "memory_recent_episodes"
+      type: "async function"
+      signature: "async def memory_recent_episodes(ctx, *, scope='agent', session_id=None, domain_id=None, brain_variant=None, specialization=None, limit=20) -> list[dict[str, Any]]"
+      description: "Read recent unreflected L1 episodes from Valkey working-memory ring (or session ring) with PG cold-cache fallback under caller tenant/project/domain/scope boundaries."
+      errors: ["AuthzError", "ValidationError", "StoreUnavailable"]
     - name: "memory_add"
       type: "async function"
-      signature: "async def memory_add(ctx, *, content, kind='note', scope='agent', domain_id=None, specializations=None, brain_variant=None, metadata=None) -> str"
-      description: "Append a poisoning-screened episode in caller scope with bounded content/metadata, domain_id, brain_variant, and specializations."
+      signature: "async def memory_add(ctx, *, content, kind='note', scope='agent', domain_id=None, specializations=None, brain_variant=None, type_hint=None, session_id=None, metadata=None) -> str"
+      description: "Append a poisoning-screened episode in caller scope with optional session_id, write-through to Valkey L1 buffer, fail-open NATS wake publish, and epoch bump."
       errors: ["AuthzError", "GovernedWriteRejected", "ValidationError", "StoreUnavailable"]
     - name: "memory_feedback"
       type: "async function"
       signature: "async def memory_feedback(ctx, retrieval_id, outcome) -> None"
-      description: "Record outcome (useful|not_useful|harmful); enforces retrieval ownership, reverses prior applied_delta, requires >=2 agent_id harmful votes on shared scopes, and audits denials."
-      errors: ["AuthzError"]
+      description: "Flush any buffered RetrievalTelemetryBatcher entry for retrieval_id, then record outcome (useful|not_useful|harmful); rejects kb-ret: and ep-ret: synthetic IDs with ValidationError, enforces retrieval ownership, reverses prior applied_delta, and invalidates tenant L2 cache epoch."
+      errors: ["AuthzError", "ValidationError"]
+    - name: "memory_distill"
+      type: "async function"
+      signature: "async def memory_distill(ctx, *, brain_variant=None, consolidate_after=True) -> dict[str, Any]"
+      description: "Self-scoped explicit reflection trigger (and optional consolidation when consolidate_after=True) under caller tenant/agent identity, rate-limited by Valkey/in-process 60s cooldown and protected by reflect() distributed lease."
+      errors: ["AuthzError", "ValidationError", "StoreUnavailable"]
     - name: "memory_forget"
       type: "async function"
-      signature: "async def memory_forget(ctx, memory_id, *, reason) -> None"
-      description: "Soft-retire and supersede a memory within caller scope/ownership with audit reason."
-      errors: ["AuthzError"]
+      signature: "async def memory_forget(ctx, memory_id, *, reason, superseded_by=None) -> None"
+      description: "Soft-retire a memory within caller scope/ownership with audit reason and optional validated superseded_by target recorded in provenance."
+      errors: ["AuthzError", "ValidationError"]
+    - name: "memory_supersede"
+      type: "async function"
+      signature: "async def memory_supersede(ctx, *, old_memory_id, summary, reason, type=None, scope=None, confidence=None, brain_variant=None, specializations=None) -> dict[str, Any]"
+      description: "Atomically insert replacement Memory carrying supersedes=old_memory_id and soft-retire old_memory_id within tenant/caller scope."
+      errors: ["AuthzError", "GovernedWriteRejected", "ValidationError", "KeyError", "StoreUnavailable"]
     - name: "agent_profile_get"
       type: "async function"
       signature: "async def agent_profile_get(ctx) -> AgentProfile"
@@ -110,17 +125,17 @@ interfaces:
     - name: "graph_neighbors"
       type: "async function"
       signature: "async def graph_neighbors(ctx, *, id, rel=None, depth=1, scope='project', domain_id=None) -> Sequence[Mapping[str, Any]]"
-      description: "Scoped graph neighborhood traversal via GraphPort with PostgreSQL CTE fallback."
+      description: "Scoped graph neighborhood traversal via GraphPort with PostgreSQL CTE fallback, enforcing agent_id ownership for scope='agent' nodes."
       errors: ["AuthzError", "StoreUnavailable"]
     - name: "context_slice"
       type: "async function"
       signature: "async def context_slice(ctx, *, task_id, depth=6, scope='project', domain_id=None, layers=None, max_tokens=2000) -> Sequence[Mapping[str, Any]]"
-      description: "Deterministic SDD ancestor DAG slice within caller tenant/project/domain scope."
+      description: "Deterministic SDD ancestor DAG slice within caller tenant/project/domain scope, excluding L2 MEMORY entities."
       errors: ["AuthzError", "StoreUnavailable"]
     - name: "blast_radius"
       type: "async function"
       signature: "async def blast_radius(ctx, *, doc_id, depth=6, scope='project', domain_id=None) -> Sequence[Mapping[str, Any]]"
-      description: "Downstream SDD graph impact closure within caller tenant/project/domain scope."
+      description: "Downstream SDD graph impact closure within caller tenant/project/domain scope, excluding L2 MEMORY entities."
       errors: ["AuthzError", "StoreUnavailable"]
     - name: "knowledge_search"
       type: "async function"
@@ -236,7 +251,9 @@ behavior:
     - { rule: "Agent offboarding (agent_space_offboard) enforces same-agent/explicit-admin authz, audits denials, and never soft-deletes space-scoped shared memories", source: "@ears: EARS.01.03.e020" }
     - { rule: "Documentation smoke runners execute only strict shlex-allowlisted non-shell commands with scrubbed env and symlink-free workspace confinement", source: "@ears: EARS.01.04.c300" }
     - { rule: "MCP Brain Passport import hard-enforces verify_integrity=True, allow_type_override=False, single-transaction dedup, and schema_version; department_focus and docs_ingest_runbook enforce _enforce_domain_boundary", source: "@ears: EARS.01.03.e020" }
-    - { rule: "MCP gateway supports ping/notifications, thread-offloaded blocking tools, cross-platform stdio, blob_put/blob_get, accurate readOnlyHint, and bounded dependency readiness probes on /health and /ready (503 when canonical store is unreachable)", source: "@ears: EARS.01.03.e020" }
+    - { rule: "MCP gateway supports event-driven SSE (15s keepalive, ENGRAMORY_MAX_SSE_SESSIONS=256 cap + idle eviction returning 503), cross-replica Valkey eng:sse:meta:{session_id} principal checks + Pub/Sub relay, zero-Lua sliding-window rate limits (HTTP 429 / JSON-RPC -32029 + Retry-After), and bounded /health and /ready probes (valkey, nats, db_pool, and 503 when canonical store is unreachable)", source: "@ears: EARS.01.03.e020" }
+    - { rule: "memory_search mints RFC 9562 UUIDv7 retrieval_id values via RetrievalTelemetryBatcher with fail-open async batching to memory_retrievals and memory_usage_stats; memory_feedback awaits flush_for_retrieval() before updating score delta", source: "@ears: EARS.01.03.a100" }
+    - { rule: "memory_distill enforces self-scoped authorization and a 60s per-(tenant_id, agent_id) Valkey/local cooldown", source: "@ears: EARS.01.03.d400" }
   state_transitions:
     - { from: "Received", to: "Denied", trigger: "scope check fails OR missing evidence", source: "@bdd: BDD.01.03.e500" }
     - { from: "Received", to: "Executed", trigger: "authorized", source: "@bdd: BDD.01.03.a100" }

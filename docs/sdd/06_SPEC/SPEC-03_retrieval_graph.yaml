@@ -15,9 +15,9 @@ title: "Retrieval & Graph"
 
 document_control:
   status: Approved
-  version: "1.1"
+  version: "1.4"
   date_created: "2026-06-22T00:00:00"
-  last_updated: "2026-11-22T00:00:00"
+  last_updated: "2026-12-06T00:00:00"
   author: "Engramory team"
   component: "Repository + AccessSurface Retrieval & Graph"
   tdd_ready_score: "95/100"
@@ -47,15 +47,15 @@ interfaces:
   exports:
     - name: "memory_search"
       type: "async function"
-      signature: "async def memory_search(ctx: ActorContext, query: str, *, scope: str = 'agent', tenant_id: str | None = None, domain_id: str | None = None, brain_variant: str | None = None, specialization: str | None = None, k: int = 8, token_budget: int | None = 2000, expand_graph: bool = False, include_knowledge: bool = False) -> list[MemoryHit]"
-      description: "Scoped hybrid memory retrieval backed by `Repository.get_memories` (indexable HNSW cosine + GIN `ts_lex` + escaped `ILIKE` ranking), optional `GraphPort` neighborhood expansion, and optional L0 knowledge fusion."
-      errors: ["StoreUnavailable: fail closed", "AuthzError"]
+      signature: "async def memory_search(ctx: ActorContext, query: str, *, scope: str = 'agent', tenant_id: str | None = None, domain_id: str | None = None, brain_variant: str | None = None, specialization: str | None = None, memory_types: Sequence[str] | None = None, k: int = 8, token_budget: int | None = 2000, expand_graph: bool = False, include_knowledge: bool = False, include_recent_l1: bool = True) -> list[MemoryHit]"
+      description: "Scoped hybrid memory retrieval backed by 3-tier fail-open Valkey cache, provenance/L2 MEMORY GraphRAG neighbor expansion (when expand_graph=True), optional L0 knowledge fusion, and async RetrievalTelemetryBatcher writes to memory_retrievals + memory_usage_stats."
+      errors: ["StoreUnavailable: fail closed", "ValidationError", "AuthzError"]
     - name: "graph_neighbors"
       type: "async function"
       signature: "async def graph_neighbors(ctx: ActorContext, *, id: str, rel: str | None = None, depth: int = 1, scope: str = 'project', domain_id: str | None = None) -> Sequence[Mapping[str, Any]]"
-      description: "Bounded scope/tenant/domain-filtered relationship traversal via GraphPort with PostgreSQL recursive CTE fallback."
+      description: "Bounded scope/tenant/domain/agent-filtered relationship traversal via GraphPort with PostgreSQL recursive CTE fallback (`exclude_memory=True` on SDD `ancestors`/`descendants`)."
       errors: ["AuthzError", "StoreUnavailable"]
-      note: "Graph traversal rides on @bdd: BDD.01.03.a100 with project/domain/scope predicates on every hop."
+      note: "Graph traversal rides on @bdd: BDD.01.03.a100 with project/domain/scope/agent_id predicates on every hop."
     - name: "knowledge_search"
       type: "async function"
       signature: "async def knowledge_search(ctx: ActorContext, query: str, *, domain_id: str | None = None, query_vec: Sequence[float] | None = None, scope: str | None = None, modality: str | None = None, expand_graph: bool = False, graph_depth: int = 1, limit: int = 5) -> list[KBSection]"
@@ -69,10 +69,13 @@ data_models:
       fields:
         - { name: "memory_id", type: "MemoryId", required: true, description: "Result id" }
         - { name: "summary", type: "str", required: true, description: "Distilled text" }
-        - { name: "score", type: "float", required: true, description: "Ranked retrieval score" }
+        - { name: "score", type: "float", required: true, description: "Ranked retrieval relevance score" }
         - { name: "provenance", type: "Mapping[str, Any]", required: true, description: "Deeply frozen source trace" }
         - { name: "retrieval_id", type: "RetrievalId", required: true, description: "memory_retrievals row id (migration 0003) — pass to memory_feedback" }
         - { name: "token_count", type: "int", required: true, description: "summary token count, for budget accounting" }
+        - { name: "memory_type", type: "str", required: false, description: "semantic|episodic|procedural (default: episodic)" }
+        - { name: "relevance_score", type: "float", required: false, description: "Composite retrieval relevance score (default: 0.0)" }
+        - { name: "confidence", type: "float", required: false, description: "Stored confidence score in [0, 1] (default: 0.5)" }
 
 behavior:
   validation_rules:
@@ -86,10 +89,11 @@ behavior:
 implementation_notes:
   constraints: ["Retrieval p95 within @threshold:PRD.01.perf.retrieval_p95", "Graph optional behind GraphPort"]
   patterns:
-    - "L2 memories ranking (`Repository.get_memories`): indexable two-leg HNSW vector (`ORDER BY embedding <=> qv LIMIT pool`) and `memories.ts_lex` / escaped `ILIKE` candidate CTEs fused with `1 / (1 + cosine_dist) + min(1.0, ts_rank_cd(ts_lex, websearch_to_tsquery('english', q))) + (0.25 if ILIKE else 0.0)` and `valid_from DESC` tie-break"
+    - "L2 memories ranking (`Repository.get_memories` / `get_memories_scored`): indexable two-leg HNSW vector (`ORDER BY embedding <=> qv LIMIT pool`) and `memories.ts_lex` / escaped `ILIKE` candidate CTEs fused with weighted `vector_sim + lexical_rank + 0.15*confidence + source_trust_prior + type_differentiated_recency_decay` (`episodic` 14d half-life scale vs `semantic`/`procedural` 365d durable protection) and `valid_from DESC` tie-break"
     - "L0 knowledge ranking (`Repository.search_kb_sections`): 3-leg hybrid RRF (`rrf_k = 60`) combining pgvector HNSW leg (`kb_sections` direct `ORDER BY embedding <=> qv`), `ts_lex` GIN + escaped `ILIKE` leg, and optional GraphPort/CTE hop expansion"
     - "Default filter: status = 'active' AND valid_to IS NULL (partial index idx_memories_tenant_live, migration 0003); include_quarantined=False by default"
-    - "Every returned `memory_search` hit writes a `memory_retrievals` row and carries its `retrieval_id` (while `agent_brain_compare` skips retrieval logging); `token_budget` (default @threshold:PRD.01.perf.context_token_budget ) filters by cumulative summary tokens (`continue` past oversized hits)"
+    - "Every returned `memory_search` hit carries an in-process RFC 9562 UUIDv7 `retrieval_id` batched asynchronously via `RetrievalTelemetryBatcher` -> `Repository.flush_retrieval_batch` into `memory_retrievals` and `memory_usage_stats` (`ON CONFLICT (id) DO NOTHING`, avoiding `UPDATE memories` row locks; `agent_brain_compare` skips logging); `token_budget` filters by cumulative summary tokens (`continue` past oversized hits)"
+    - "L2 `MEMORY` GraphRAG: `GraphPort` and PostgreSQL CTE visibility enforce `agent_id` checks on `scope='agent'` nodes; `purge_stale_graph_entities`/`purge_stale_nodes` preserve `MEMORY` nodes, and SDD `find_ancestors`/`find_descendants` keep `exclude_memory=True`"
   performance_considerations: ["Cap graph hops and knowledge_search limit (MAX_K=100); pooled connections + HNSW candidate CTEs"]
 
 tdd_contracts:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # aidoc-local-flow-ci self-review — Pass 1 (deterministic gate) + Pass 2 (independent reviewer).
 #
-#   review --issue N | --requirements FILE | --requirements none    run a review round
+#   review --issue pc-task-ID|N | --requirements FILE | --requirements none    run a review round
 #   review --status                                                 show the current verdict (JSON)
 #   review --verify [--quiet]                                       exit 0 iff a valid PASS exists
 #                                                                   for exactly the current change
@@ -142,6 +142,45 @@ verify() {
   return 0
 }
 
+load_shm_llm_api_key() {
+  [[ -z ${LLM_API_KEY:-} ]] || return 0
+  [[ " $env_pass " == *" LLM_API_KEY "* ]] || return 0
+  local shm_file="${OPENBAO_ENV_FILE:-/dev/shm/openbao-env.sh}"
+  [[ -f $shm_file && ! -L $shm_file ]] || return 0
+  local resolved=""
+  if command -v realpath >/dev/null 2>&1; then
+    resolved=$(realpath "$shm_file" 2>/dev/null || true)
+  elif command -v readlink >/dev/null 2>&1; then
+    resolved=$(readlink -f "$shm_file" 2>/dev/null || true)
+  fi
+  [[ -n $resolved && $resolved == /dev/shm/* && -f $resolved && ! -L $resolved ]] || return 0
+  local uid_mode="" expected_uid
+  expected_uid=$(id -u)
+  uid_mode=$(stat -c '%u:%a' "$resolved" 2>/dev/null || stat -f '%u:%Lp' "$resolved" 2>/dev/null || true)
+  [[ $uid_mode == "${expected_uid}:600" ]] || return 0
+  local line clean val=""
+  while IFS= read -r line || [[ -n $line ]]; do
+    clean="${line#"${line%%[![:space:]]*}"}"
+    clean="${clean%"${clean##*[![:space:]]}"}"
+    [[ -n $clean && $clean != \#* ]] || continue
+    [[ $clean == export\ * ]] && clean="${clean#export }"
+    clean="${clean#"${clean%%[![:space:]]*}"}"
+    if [[ $clean == LLM_API_KEY=* ]]; then
+      val="${clean#LLM_API_KEY=}"
+      val="${val#"${val%%[![:space:]]*}"}"
+      val="${val%"${val##*[![:space:]]}"}"
+      if [[ ( $val == \"*\" && $val == *\" ) || ( $val == \'*\' && $val == *\' ) ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+      if [[ -n $val ]]; then
+        LLM_API_KEY="$val"
+        return 0
+      fi
+    fi
+  done < "$resolved"
+  return 0
+}
+
 # --- argument handling ----------------------------------------------------------------------
 req_kind="" req_ref=""
 case ${1:-} in
@@ -154,15 +193,17 @@ case ${1:-} in
     rm -f "$state"; echo "review: round counter reset for '$branch' (human-confirmed; prior rounds archived)"; exit 0 ;;
   --check)
     [[ -n $cmd_cfg && -n $model ]] || { echo "review: --check needs REVIEW_CMD and REVIEW_MODEL in .ci-config" >&2; exit 3; }
+    load_shm_llm_api_key
+    env_chk=(); [[ -n ${LLM_API_KEY:-} ]] && env_chk+=(LLM_API_KEY="$LLM_API_KEY")
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-    if out=$(printf 'Reply with exactly: OK\n' | CI_ROOT="$root" REVIEW_MODEL="$model" REVIEW_HTTP_TIMEOUT="${REVIEW_HTTP_TIMEOUT:-}" bash -c "exec $cmd_cfg" 2>"$tmp/err"); then
+    if out=$(printf 'Reply with exactly: OK\n' | env "${env_chk[@]}" CI_ROOT="$root" REVIEW_MODEL="$model" REVIEW_HTTP_TIMEOUT="${REVIEW_HTTP_TIMEOUT:-}" bash -c "exec $cmd_cfg" 2>"$tmp/err"); then
       [[ -n $out ]] || { echo "review: endpoint answered empty (model $model)" >&2; exit 3; }
       echo "review: endpoint OK (model $model, $(printf '%s' "$out" | wc -c) bytes)"; exit 0
     fi
     echo "review: endpoint check FAILED (model $model): $(head -c 300 "$tmp/err")" >&2; exit 3 ;;
   --issue) req_kind=issue; req_ref=${2:-} ;;
   --requirements) req_kind="file"; req_ref=${2:-} ;;
-  *) echo "usage: review --issue N | --requirements FILE|none | --status | --verify | --check" >&2; exit 3 ;;
+  *) echo "usage: review --issue pc-task-ID|N | --requirements FILE|none | --status | --verify | --check" >&2; exit 3 ;;
 esac
 [[ $mode == off ]] && { echo "review: REVIEW=off in .ci-config — nothing to do"; exit 0; }
 [[ -n $req_ref ]] || die "missing value for --$req_kind"
@@ -173,22 +214,43 @@ case $cwd_mode in isolated|repo) ;; *) die "REVIEW_CWD must be isolated or repo 
 [[ $branch != "$(ci_base_branch)" ]] || die "review runs on a feature branch, not $(ci_base_branch)"
 [[ -z $(git status --porcelain) ]] || die "commit your work first — the review is bound to committed HEAD"
 git fetch "$remote" "$(ci_base_branch)" --quiet 2>/dev/null || true
+_fb_base=$(ci_base_branch)
+_require_fresh_base="${REQUIRE_FRESH_BASE:-$(ci_config REQUIRE_FRESH_BASE 1)}"
+if [[ $_require_fresh_base != 0 ]] && git rev-parse --verify --quiet "$remote/$_fb_base" >/dev/null 2>&1; then
+  if ! git merge-base --is-ancestor "$remote/$_fb_base" HEAD; then
+    _behind=$(git rev-list --count "HEAD..$remote/$_fb_base" 2>/dev/null || echo "?")
+    die "branch '$branch' is $_behind commit(s) behind $remote/$_fb_base — run: task sync (merge-only; never rebase pushed commits; canon: https://github.com/vladm3105/aidoc-hybrid-ci/blob/main/docs/CONFLICT_RESOLUTION.md)"
+  fi
+fi
 fingerprint
 [[ -n $rubric_sha ]] || die "rubric $rubric is not committed (copy templates/review-rubric.md, adapt, commit)"
 
 # requirements (never author-written notes: an issue, a committed file, or explicitly none)
 case $req_kind in
   issue)
-    [[ $req_ref =~ ^[0-9]+$ ]] || die "--issue expects a number"
-    if [[ $(ci_issue_forge) == github ]]; then
-      command -v gh >/dev/null || die "gh CLI needed for --issue"
+    if [[ $(ci_issue_forge) == paperclip ]]; then
+      ci_is_paperclip_issue "$req_ref" || die "--issue expects a Paperclip task ID (pc-task-<id>); GitHub/Gitea issues are disabled (ISSUE_FORGE=paperclip)"
+      requirements=$(paperclip_issue_text "$req_ref" 2>/dev/null) \
+        || die "cannot read Paperclip task $req_ref (set PAPERCLIP_API_TOKEN/OPENBAO_ENV_FILE or check aiops-harness paperclip get)"
+      [[ -n $requirements ]] || die "cannot read Paperclip task $req_ref (empty response)"
+      issue=$req_ref
+    elif ci_is_paperclip_issue "$req_ref"; then
+      requirements=$(paperclip_issue_text "$req_ref" 2>/dev/null) \
+        || die "cannot read Paperclip task $req_ref (set PAPERCLIP_API_TOKEN/OPENBAO_ENV_FILE or check aiops-harness paperclip get)"
+      [[ -n $requirements ]] || die "cannot read Paperclip task $req_ref (empty response)"
+      issue=$req_ref
     else
-      [[ -n ${GITEA_TOKEN:-} ]] || die "GITEA_TOKEN not set (gitea backend)"
-    fi
-    # Issues live on the issue forge (split mode: GitHub), not necessarily where the PR is (G1).
-    requirements=$(ci_enter_issue_forge && forge_issue_text "$req_ref" 2>/dev/null) \
-      || die "cannot read issue #$req_ref"
-    issue=$req_ref ;;
+      [[ $req_ref =~ ^[0-9]+$ ]] || die "--issue expects a Paperclip task ID (pc-task-<id>) or numeric issue ID"
+      if [[ $(ci_issue_forge) == github ]]; then
+        command -v gh >/dev/null || die "gh CLI needed for --issue"
+      else
+        [[ -n ${GITEA_TOKEN:-} ]] || die "GITEA_TOKEN not set (gitea backend)"
+      fi
+      # Issues live on the issue forge (split mode: GitHub), not necessarily where the PR is (G1).
+      requirements=$(ci_enter_issue_forge && forge_issue_text "$req_ref" 2>/dev/null) \
+        || die "cannot read issue #$req_ref"
+      issue=$req_ref
+    fi ;;
   file)
     issue=""
     if [[ $req_ref == none ]]; then requirements="(No written requirements were provided. Review for correctness, safety and rubric compliance only.)"
@@ -242,7 +304,7 @@ fi
 # --- Pass 1: deterministic gate -------------------------------------------------------------
 echo "review: Pass 1 — task ci"
 p1_log=$(mktemp); trap 'rm -f "$p1_log"' EXIT
-task ci >"$p1_log" 2>&1; p1_rc=$?
+CI_TREE_CACHE=1 task ci >"$p1_log" 2>&1; p1_rc=$?
 summary="$root/.ci-out/summary.json"
 if [[ $p1_rc -ne 0 ]]; then
   echo "review: Pass 1 FAILED — fix task ci first (see .ci-out/summary.json)"
@@ -304,6 +366,7 @@ run_reviewer() {  # $1 prompt file, $2 output file
   # The default reviewer (review-llm) needs its HTTP timeout even when a project's
   # REVIEW_ENV drifted; pass it explicitly rather than trusting the allow-list.
   [[ " $env_pass " == *" REVIEW_HTTP_TIMEOUT "* ]] || env_pass+=" REVIEW_HTTP_TIMEOUT"
+  load_shm_llm_api_key
   for v in $env_pass; do [[ -n ${!v:-} ]] && envs+=("$v=${!v}"); done
   local to=(); command -v timeout >/dev/null && to=(timeout "$timeout_s")
   (cd "$wd" && env -i "${envs[@]}" "${to[@]}" bash -c "$cmd_cfg" <"$1" >"$2" 2>"$2.stderr"); rc=$?
@@ -347,14 +410,26 @@ if (( redact_on == 0 )); then
 fi
 redact_text() {  # stdin -> stdout; scanned at a random temp path, so repo allowlists never match
   if (( redact_on == 0 )); then cat; return; fi
-  local f="$redact_dir/chunk" out="$redact_dir/findings.json" s text
+  local f="$redact_dir/chunk" out="$redact_dir/findings.json" s
   cat >"$f"
   gitleaks detect --no-git --source "$f" --no-banner --report-format json --report-path "$out" >/dev/null 2>&1 || true
-  text=$(cat "$f")
   while IFS= read -r s; do
-    [[ -n $s ]] && text=$(jq -Rn --arg t "$text" --arg s "$s" --arg m "$redact_marker" '$t | split($s) | join($m)')
+    if [[ -n $s ]]; then
+      jq -Rjs --arg s "$s" --arg m "$redact_marker" 'split($s) | join($m)' "$f" >"$f.tmp" || return 1
+      mv "$f.tmp" "$f"
+    fi
   done < <(jq -r '.[] | .Secret // empty' "$out" 2>/dev/null)
-  printf '%s\n' "$text"
+  jq -Rjs --arg m "$redact_marker" '
+    gsub("(?i)(?<p>[a-z][a-z0-9+.\\-]{0,31}:/" + "/)[^@\\s/:\"\\x27,]{1,128}:[^@\\s/\"\\x27,]{1,256}@"; "\(.p)\($m)@")
+    | gsub("(?i)-----BEGIN\\s+(?:[A-Z0-9-]{1,16}\\s+){0,3}PRIVATE\\s+KEY-----[\\s\\S]{0,8192}?-----END\\s+(?:[A-Z0-9-]{1,16}\\s+){0,3}PRIVATE\\s+KEY-----"; $m)
+    | gsub("(?i)-----BEGIN\\s+(?:[A-Z0-9-]{1,16}\\s+){0,3}PRIVATE\\s+KEY-----"; $m)
+    | gsub("(?i)(?<h>Authorization:\\s*Basic\\s+)[A-Za-z0-9+/=]{8,}"; "\(.h)\($m)")
+    | gsub("(?i)\\bBasic\\s+[A-Za-z0-9+/]{12,}={0,2}\\b"; "Basic \($m)")
+    | gsub("(?i)\\bBearer\\s+[A-Za-z0-9._+/~=-]{12,}"; "Bearer \($m)")
+    | gsub("\\b(?:(?:sk-lf|sk|pk|rk|gsk|ghp|gho|ghs|ghu|ghr|glpat|xapp|xox[pbaros])[-_]|github_pat_|hvs\\.|hvb\\.|AIza|AKIA|ASIA)[-_A-Za-z0-9.]{12,}\\b"; $m)
+  ' "$f" >"$f.tmp" || return 1
+  mv "$f.tmp" "$f"
+  cat "$f"
 }
 
 # framework-built conflict context (canon: https://github.com/vladm3105/aidoc-hybrid-ci/blob/main/docs/CONFLICT_RESOLUTION.md#5-verification-after-a-sync §5): the author cannot edit it
@@ -477,7 +552,7 @@ jq -n --argjson m "$merged" --arg verdict "$verdict" --argjson capped "$capped" 
   { schema: 1, verdict: $verdict, round_cap_reached: $capped, lockfile_only: $lockonly, round: $round, max_rounds: $max, unredacted: $unred,
     branch: $branch, head: $head, base: $base, diff_sha256: $diff,
     rubric: $rubric, rubric_sha256: $rsha,
-    requirements: { kind: $rkind, ref: $rref, sha256: $rhash }, issue: (if $issue == "" then null else ($issue|tonumber) end),
+    requirements: { kind: $rkind, ref: $rref, sha256: $rhash }, issue: (if $issue == "" then null elif ($issue | test("^[0-9]+$")) then ($issue|tonumber) else $issue end),
     reviewer: { cmd: $cmd, model: $model, cwd: $cwd },
     review_exclude: { paths: $excl, source: $exsrc },
     pass1: $pass1, chunks: $chunks, responses: $responses,
@@ -507,6 +582,27 @@ md="$state_dir/$key.md"
   if [[ $verdict == PASS ]]; then echo; echo "Multi-agent self-review per OPS-0065 (${model:-reviewer}): PASS"; fi
 } >"$md"
 mkdir -p "$root/.ci-out" && cp "$state" "$root/.ci-out/review.json" && cp "$md" "$root/.ci-out/review.md"
+
+# --- Non-blocking PLAN-010 Phase 3 shadow/advisory benchmarking hook (pre_push_review) ---------
+if [[ ${REVIEW_SHADOW_BENCHMARK:-1} != 0 && -n ${issue:-} && ${issue:-} == pc-task-* ]]; then
+  shadow_primary_rc=2
+  case $verdict in
+    PASS) shadow_primary_rc=0 ;;
+    REVISE) shadow_primary_rc=1 ;;
+    *) shadow_primary_rc=2 ;;
+  esac
+  if command -v aiops-harness >/dev/null 2>&1; then
+    aiops-harness ci review-shadow \
+      --repo-root "$root" \
+      --issue "$issue" \
+      --stage pre_push_review \
+      --round "$round" \
+      --primary-verdict "$verdict" \
+      --primary-exit-code "$shadow_primary_rc" \
+      --markdown-out "$root/.ci-out/shadow-benchmark.md" \
+      >/dev/null 2>&1 || true
+  fi
+fi
 
 # --- BLOCK escalation on an existing PR ---------------------------------------------------------
 if [[ $verdict == BLOCK ]]; then

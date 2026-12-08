@@ -1,0 +1,234 @@
+# CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml — PLAN-027 Phase 3 L2 GraphRAG, Multi-Worker Leases & Async Telemetry (TASK-3 / pc-task-1453)
+
+document_control:
+  project_name: platform-engramory
+  document_id: CHG-016
+  version: '1.0'
+  status: Completed
+  author: Antigravity + Operator
+  created_date: '2026-12-06'
+  last_updated: '2026-12-06'
+  framework_version: 0.96.25
+  revision_history:
+  - version: '1.0'
+    date: '2026-12-06'
+    author: Antigravity + Operator
+    description: PLAN-027 Phase 3 (TASK-3 / pc-task-1453) SDD2C change record implementing scope-isolated L2 MEMORY GraphRAG projection/exclusion/expansion, Valkey/PG distillation leases and advisory consolidation locks, debounced NATS wake listener, memory_distill tool, and async UUIDv7 RetrievalTelemetryBatcher.
+id: CHG-016
+doc_id: CHG-016
+chg_id: CHG-016
+status: Completed
+title: "L2 GraphRAG Isolation, Multi-Worker Leases & Async Retrieval Telemetry (PLAN-027 TASK-3 / pc-task-1453)"
+classification:
+  type: Type-F
+  weight: C2
+  flow: SDD2C
+metadata:
+  document_type: chg-document
+  layer: 9
+  purpose: governance
+  last_updated: '2026-12-06'
+  change_level:
+    value: C2
+  change_source:
+    value: sdd
+change_control:
+  chg_id: CHG-016
+  status: Completed
+  flow: sdd_to_code
+  flow_code: SDD2C
+  change_level: C2
+  change_source: sdd
+  entry_gate: GATE-SPEC
+  semver_impact: minor
+  version_action: bump
+  author: Antigravity + Operator
+  date_proposed: '2026-12-06T18:00:00'
+  date_approved: '2026-12-06T18:00:00'
+  date_implemented: '2026-12-06'
+  supersedes:
+  - docs/archive/CHG-016/SPEC-01_access_surface_v1.7.yaml
+  - docs/archive/CHG-016/SPEC-03_retrieval_graph_v1.3.yaml
+  - docs/archive/CHG-016/SPEC-04_distillation_engine_v1.4.yaml
+decision:
+  decision_id: DEC-CHG-016
+  title: "Project Shared L2 Memories into Isolated GraphRAG Anchors, Protect Multi-Worker Distillation with Distributed Leases, and Batch Read Telemetry Off the Hot Path"
+  status: Ratified
+  context: "Shared L2 memories were never projected into graph_entities/GraphPort for multi-hop memory_search expansion; SDD graph helpers lacked agent_id gating and MEMORY exclusion; parallel worker instances could race reflect() and consolidate_memories() on overlapping tenants; every memory_search synchronously wrote memory_retrievals and locked memories rows before returning."
+  choice: "Execute PLAN-027 TASK-3 (pc-task-1453) under SDD2C (C2): add scope-isolated L2 MEMORY + stub-guarded provenance edge projection in reflect()/project_batch() (never projecting scope='agent'), enforce agent_id ownership on GraphPort/PG/Neo4j and exclude MEMORY from SDD purge/context_slice/blast_radius; add Valkey NX EX 120 + PG distillation_leases locking for reflect(), pg_try_advisory_xact_lock for consolidate_memories(), concurrent debounced engramory.reflect.wake.> listener in workers/runner.py, and self-scoped 60s cooldown memory_distill tool; add stdlib-only RetrievalTelemetryBatcher with in-process RFC 9562 UUIDv7 minting, idempotent memory_retrievals + memory_usage_stats batching, and deterministic flush_for_retrieval() before memory_feedback."
+  consequences: "Agents gain multi-hop L2 provenance context without leaking private memories or polluting SDD slices, concurrent workers run race-free, and memory_search avoids synchronous row-lock contention on memories while keeping immediate memory_feedback deterministic."
+  alternatives_considered:
+  - option: In-memory threading locks for reflect() and synchronous UPDATE memories on every search
+    rationale_rejected: Process-local locks fail across distributed worker containers; updating memories rows on every read serializes hot vector searches under concurrency.
+change_description:
+  what: "Implement PLAN-027 Phase 3 across docs/archive/CHG-016/, docs/sdd/, docs/ARCHITECTURE.md, src/engramory/, and tests/."
+  why: "Deliver L2 GraphRAG, multi-worker concurrency safety, event-driven wake responsiveness, and async read-path telemetry (pc-task-1453)."
+  trigger: "Approved PLAN-027 Phase 3 execution (pc-task-1453)."
+impact_assessment:
+  affected_layers:
+  - layer: SPEC
+    artifacts:
+    - SPEC-01
+    - SPEC-03
+    - SPEC-04
+    impact: Added memory_distill, RetrievalTelemetryBatcher async telemetry + flush-before-feedback, L2 MEMORY GraphRAG projection/exclusion/agent_id scoping, reflect Valkey/PG leases, advisory consolidation locks, and wake listener.
+  - layer: IPLAN
+    artifacts:
+    - IPLAN-00
+    - IPLAN-16
+    impact: Registered IPLAN-16 in IPLAN-00_index.yaml and defined SLICE-16 execution/rollback DAG.
+  cascade_direction: downstream
+  risk_level: Medium
+justification: "Implements PLAN-027 Phase 3 (pc-task-1453, yellow-tier) on top of resolved TASK-1 and TASK-2 prerequisites."
+scope:
+  in_scope:
+  - "PLAN-027 TASK-3 (pc-task-1453): L2 MEMORY GraphRAG projection & scoping, multi-worker leases & debounced NATS wake listener, self-scoped memory_distill tool, stdlib RetrievalTelemetryBatcher, docs sync, and unit + live PG18/Valkey integration tests"
+  out_of_scope:
+  - "Phase 4 24x7 production hardening, DLQ replay & OTel metrics (pc-task-1454)"
+  - "Phase 5 Stage Valkey ACLs & cutover in platform-stage-ops (pc-task-1455)"
+  files_to_touch: &id001
+  - docs/archive/CHG-016/SPEC-01_access_surface_v1.7.yaml
+  - docs/archive/CHG-016/SPEC-03_retrieval_graph_v1.3.yaml
+  - docs/archive/CHG-016/SPEC-04_distillation_engine_v1.4.yaml
+  - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
+  - docs/sdd/06_SPEC/SPEC-03_retrieval_graph.yaml
+  - docs/sdd/06_SPEC/SPEC-04_distillation_engine.yaml
+  - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
+  - docs/sdd/08_IPLAN/IPLAN-16_l2-graphrag-worker-concurrency-and-async-telemetry.swf.yaml
+  - docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml
+  - docs/sdd/graph/SLICE-16_l2-graphrag-worker-concurrency-and-async-telemetry.graph.yaml
+  - src/engramory/ports/graph.py
+  - src/engramory/core/memory_cache.py
+  - src/engramory/core/repository.py
+  - src/engramory/core/telemetry_batcher.py
+  - src/engramory/adapters/dev/graph_neo4j.py
+  - src/engramory/workers/graph_projection.py
+  - src/engramory/workers/distillation.py
+  - src/engramory/workers/runner.py
+  - src/engramory/access/authz.py
+  - src/engramory/access/surface.py
+  - src/engramory/mcp/server.py
+  - src/engramory/cli.py
+  - docs/ARCHITECTURE.md
+  - tests/security/test_failclosed.py
+  - tests/unit/test_plan027_phase3_unit.py
+  - tests/integration/test_plan027_phase3.py
+implementation:
+  steps:
+  - step: Archived SPEC-01 (v1.7), SPEC-03 (v1.3), and SPEC-04 (v1.4) to docs/archive/CHG-016/ and bumped to v1.8, v1.4, and v1.5
+    phase: documentation_sync
+    artifact: SPEC-01, SPEC-03, SPEC-04
+    archive_path: docs/archive/CHG-016/
+    current_version: '1.7'
+    new_version: '1.8'
+    status: Completed
+  - step: Create IPLAN-16 and SLICE-16 and register IPLAN-16 in IPLAN-00_index.yaml
+    phase: iplan_creation
+    artifact: IPLAN-16
+    status: Completed
+  - step: Synchronize docs/ARCHITECTURE.md and verification suites on completion
+    phase: documentation_sync
+    artifact: IPLAN-00_index and docs/
+    status: Completed
+  artifacts_modified:
+  - id: IPLAN-16
+    file: docs/sdd/08_IPLAN/IPLAN-16_l2-graphrag-worker-concurrency-and-async-telemetry.swf.yaml
+    change_type: created
+  rollback_steps:
+  - step: Reset feature/pc-task-1453-plan027-phase3 to d6a2bb6
+    phase: rollback
+    artifact: codebase
+verification:
+  pre_implementation_validation:
+  - description: Verify CHG-016, IPLAN-16, and SLICE-16 3-way parity
+    command: uv --project ${AIOPS_HARNESS_ROOT:-../aiops-harness} run aiops-harness iplan verify --chg-path docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml --swf-path docs/sdd/08_IPLAN/IPLAN-16_l2-graphrag-worker-concurrency-and-async-telemetry.swf.yaml --slice-path docs/sdd/graph/SLICE-16_l2-graphrag-worker-concurrency-and-async-telemetry.graph.yaml
+  post_implementation_validation:
+  - description: Full quality, unit+real-DB+Valkey integration (>=85% coverage), SDD graph invariants, docs lint/drift, and task ci gates
+    command: task doctor && task check && task sdd:check && task ci
+  exit_criteria:
+    all_tests_pass: true
+    no_regressions: true
+    zero_security_downgrade: true
+gate_approval:
+  gate: GATE-SPEC
+  approved: false
+  approver: Pending LLM-Judge approval in Stage Paperclip (pc-task-1453, yellow-tier)
+  role: Judge (yellow)
+  approval_date: '2026-12-06'
+  evidence: Verified locally against live PG18 + Valkey 8 prior to PR creation.
+  approved_scope_files: *id001
+rollback_plan:
+  strategy: branch-reset
+  steps:
+  - git reset --hard d6a2bb6 && uv sync --locked
+  estimated_effort: 2m
+emergency_change:
+  emergency_id: null
+  incident_severity: null
+  fix_deployed: null
+  post_mortem_due: null
+  post_mortem_completed: false
+  post_hoc_gate: null
+glossary:
+  terms:
+  - term: Stub-Guarded Provenance Anchor
+    definition: Placeholder graph_entities row inserted with properties.stub=true only when absent so L2 MEMORY edges (DERIVED_FROM/REFERENCES) preserve foreign keys without overwriting canonical SDD or document nodes.
+  - term: RetrievalTelemetryBatcher
+    definition: Stdlib-only async batcher minting RFC 9562 UUIDv7 retrieval IDs in-process and flushing idempotent memory_retrievals and memory_usage_stats writes off the search hot path with deterministic flush-before-feedback.
+creation_checklist:
+  checks:
+  - id: 1
+    check: Read every file you reference
+    status: Pass
+  - id: 2
+    check: Verify the architectural claim
+    status: Pass
+  - id: 3
+    check: Check existing struct/type signatures
+    status: Pass
+  - id: 4
+    check: Check existing INSERT/SELECT queries
+    status: Pass
+  - id: 5
+    check: Cross-reference upstream requirements
+    status: Pass
+  - id: 6
+    check: Check for existing handlers/webhooks
+    status: Pass
+  - id: 7
+    check: Couple dependent issues
+    status: Pass
+  - id: 8
+    check: Add automated test specifications
+    status: Pass
+  - id: 9
+    check: Document rollback strategy
+    status: Pass
+  - id: 10
+    check: Verify archive paths
+    status: Pass
+  - id: 11
+    check: Verify supersedes list
+    status: Pass
+  - id: 12
+    check: Verify version bumps
+    status: Pass
+  - id: 13
+    check: SDD-first implementation order
+    status: Pass
+  - id: 14
+    check: 'CHG scope: governance, not implementation plan'
+    status: Pass
+  - id: 15
+    check: Mandatory formal decision block
+    status: Pass
+validation:
+  document_structure:
+  - id_match: Verified CHG-016 matches filename
+  decision_block:
+  - decision_present: Verified DEC-CHG-016 present
+  scope:
+  - governance_only: Verified only sdd_lifecycle, iplan_creation, and documentation_sync steps present
+diff:
+  diff_stat: "PLAN-027 TASK-3 (CHG-016 / pc-task-1453)"
+  breaking_changes: false

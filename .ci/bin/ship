@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # aidoc-local-flow-ci ship — the only path to green merge statuses.
 #
-#   ship            HUMAN-APPROVED (task ship): any base branch
-#   ship --auto     AUTONOMOUS (task autoship): only when BASE_BRANCH is listed in
-#                   SHIP_AUTONOMOUS_BRANCHES; arms GitHub auto-merge, or merges on
-#                   observed green on Gitea (poll-to-green; Gitea cannot schedule)
+#   ship --auto     AGENT-SHIPPED (task autoship, standard governance): when BASE_BRANCH
+#                   is in SHIP_AUTONOMOUS_BRANCHES, arms GitHub auto-merge or merges on
+#                   observed green on Gitea; protected-config / policy-warning / deletion
+#                   gates are unlocked strictly by Paperclip human approval status
+#                   (BlockedOnApproval -> human Approve in Paperclip).
+#   ship            LEGACY/BREAK-GLASS (task ship): reserved; all tasks ship via agents
+#                   and `task autoship` with Paperclip status approval.
 #
 # Steps: preconditions → fetch base → verify self-review (REVIEW=required) → task ci-full →
-# push (hooks skipped: the gate just ran uncached) → signoff status → "review" commit status →
-# PR (created with audit-trail body + "Closes #N", or updated with a comment) → auto-merge (--auto).
+# Paperclip approval check (if warnings/deletion) → push (hooks skipped: gate ran uncached) →
+# signoff status → "review" commit status → PR + auto-merge (--auto).
 set -euo pipefail
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -40,53 +43,153 @@ fi
 
 if [[ $auto == 1 ]]; then
   [[ " $(ci_list SHIP_AUTONOMOUS_BRANCHES "") " == *" $base "* ]] \
-    || die "autoship is not allowed into '$base' (SHIP_AUTONOMOUS_BRANCHES in .ci-config) — a human runs 'task ship'"
-  [[ $review_mode == required ]] || die "autoship requires REVIEW=required (independent review is the approval)"
-  [[ ${ALLOW_TEST_DELETION:-0} != 1 ]] || die "test deletion needs a human — use 'task ship'"
+    || die "autoship is not allowed into '$base' (add '$base' to SHIP_AUTONOMOUS_BRANCHES in .ci-config; use 'task autopromote' for promotion branches)"
+  [[ $review_mode == required ]] || die "autoship requires REVIEW=required (independent review + Paperclip approval)"
 fi
 
 git fetch "$remote" "$base" --quiet || die "cannot fetch $remote/$base"
 
-# conflict gate (canon: https://github.com/vladm3105/aidoc-hybrid-ci/blob/main/docs/CONFLICT_RESOLUTION.md#5-verification-after-a-sync §5): never sign off a branch the forge cannot merge
+# fresh-base & conflict gate (canon: https://github.com/vladm3105/aidoc-hybrid-ci/blob/main/docs/CONFLICT_RESOLUTION.md#5-verification-after-a-sync §5):
+# by default (REQUIRE_FRESH_BASE=1), require $remote/$base to be an ancestor of HEAD before signing off;
+# set REQUIRE_FRESH_BASE=0 in .ci-config to relax to textual-conflict-only (git merge-tree).
+require_fresh_base="${REQUIRE_FRESH_BASE:-$(ci_config REQUIRE_FRESH_BASE 1)}"
 if ! git merge-base --is-ancestor "$remote/$base" HEAD; then
+  if [[ $require_fresh_base != 0 ]]; then
+    behind=$(git rev-list --count "HEAD..$remote/$base" 2>/dev/null || echo "?")
+    die "branch '$branch' is $behind commit(s) behind $remote/$base — run: task sync (merge-only; never rebase pushed commits; canon: https://github.com/vladm3105/aidoc-hybrid-ci/blob/main/docs/CONFLICT_RESOLUTION.md)"
+  fi
   mt_rc=0; git merge-tree --write-tree --no-messages HEAD "$remote/$base" >/dev/null 2>&1 || mt_rc=$?
   [[ $mt_rc -le 1 ]] || die "git merge-tree failed (git >= 2.38 required)"
   [[ $mt_rc -eq 0 ]] || die "branch conflicts with $remote/$base — run: task sync (canon: https://github.com/vladm3105/aidoc-hybrid-ci/blob/main/docs/CONFLICT_RESOLUTION.md)"
 fi
 
 if [[ $review_mode == required ]]; then
-  bash "$CI_BIN/review" --verify || die "no valid self-review PASS for this exact change — run: task review -- --issue <N>"
+  bash "$CI_BIN/review" --verify || die "no valid self-review PASS for this exact change — run: task review -- --issue <pc-task-ID>"
 fi
 
-task ci-full || die "ci-full failed — see .ci-out/summary.json"
-
-if [[ $auto == 1 ]] && [[ $(jq '.warnings | length' .ci-out/summary.json) -gt 0 ]]; then
-  jq -r '.warnings[] | "  - \(.)"' .ci-out/summary.json
-  die "warnings above need human review (protected config changes or report-only failures) — a human runs 'task ship'"
-fi
+CI_TREE_CACHE=1 task ci-full || die "ci-full failed — see .ci-out/summary.json"
 
 head=$(git rev-parse HEAD)
-LEFTHOOK=0 git push -u "$remote" HEAD
-forge_post_status "$head" success signoff "ship: local ci-full green" \
-  || die "signoff post failed"
-
 state_dir="$(git rev-parse --absolute-git-dir)/aidoc-ci/review"
 key=${branch//\//__}
 sync_state="$(git rev-parse --absolute-git-dir)/aidoc-ci/sync/$key.json"
 issue=""
+if [[ $review_mode == required ]] && [[ -f $state_dir/$key.json ]]; then
+  issue=$(jq -r '.issue // empty' "$state_dir/$key.json")
+fi
+if [[ -z $issue ]] && [[ -n ${PAPERCLIP_TASK_ID:-} ]]; then
+  issue=$PAPERCLIP_TASK_ID
+fi
+if [[ -z $issue ]]; then
+  issue=$(paperclip_task_id_from_head || true)
+fi
+
+paperclip_approval_note=""
+allow_policy_warnings=$(ci_config SHIP_ALLOW_POLICY_WARNINGS 0)
+warnings_count=$(jq '.warnings | length' .ci-out/summary.json)
+non_config_warnings=$(jq '[.warnings[] | select(startswith("config changed: ") | not)] | length' .ci-out/summary.json)
+report_only_warns=$(jq '.counts.warn // 0' .ci-out/summary.json)
+has_protected_critical=0
+if [[ ${ALLOW_TEST_DELETION:-0} == 1 ]]; then
+  has_protected_critical=1
+elif jq -e '.warnings[]? | test("(^|[: ])(\\.ci/|\\.ci-config|\\.github/workflows/|\\.gitea/workflows/|lefthook\\.yml)")' .ci-out/summary.json >/dev/null 2>&1; then
+  has_protected_critical=1
+elif git diff --name-only "$remote/$base...HEAD" 2>/dev/null | grep -Eq '(^\.ci/|^\.ci-config$|^\.github/workflows/|^\.gitea/workflows/|^lefthook\.yml$)'; then
+  has_protected_critical=1
+fi
+if [[ $auto == 1 ]] && [[ $allow_policy_warnings == 1 ]] && [[ $review_mode == required ]] \
+   && [[ ${ALLOW_TEST_DELETION:-0} != 1 ]] && [[ $has_protected_critical == 0 ]] && [[ $warnings_count -gt 0 ]] \
+   && [[ $non_config_warnings -eq 0 ]] && [[ $report_only_warns -eq 0 ]]; then
+  echo "ship: autonomous policy-warning clearance (SHIP_ALLOW_POLICY_WARNINGS=1, REVIEW=required PASS, $warnings_count protected-config warning(s))"
+  paperclip_approval_note="Autonomous Policy Clearance: SHIP_ALLOW_POLICY_WARNINGS=1 (REVIEW=required PASS, $warnings_count config changed warning(s))"
+  warnings_count=0
+fi
+if [[ $auto == 1 ]] && { [[ $warnings_count -gt 0 ]] || [[ ${ALLOW_TEST_DELETION:-0} == 1 ]] || [[ $has_protected_critical == 1 ]]; }; then
+  [[ $warnings_count -gt 0 ]] && jq -r '.warnings[] | "  - \(.)"' .ci-out/summary.json
+  if ! ci_is_paperclip_issue "$issue"; then
+    die "warnings or test deletions require Paperclip approval before 'task autoship', but no pc-task-* ID was resolved (pass '--issue <pc-task-id>' to 'task review' or include 'Closes: pc-task-<id>' in the HEAD commit)"
+  fi
+  require_human=$has_protected_critical
+  approval_json=""
+  if ! approval_json=$(paperclip_check_approval "$issue" "$head" "$require_human"); then
+    reason_summary="Policy warnings ($warnings_count) or protected/test-deletion changes detected on branch $branch"
+    ci_passed_verified="false"
+    if [[ -r .ci-out/summary.json ]] && jq -e --arg sha "$head" '.status == "pass" and ((.git.sha // "") == "" or .git.sha == "none" or .git.sha == $sha)' .ci-out/summary.json >/dev/null 2>&1; then
+      ci_passed_verified="true"
+    fi
+    gen_models=$(paperclip_resolve_generator_models || true)
+    req_out=""
+    if [[ $require_human == 0 ]] && [[ ${PAPERCLIP_AUTO_JUDGE:-1} == 1 ]]; then
+      echo "ship: requesting Paperclip LLM-judge evaluation for yellow-tier task $issue ..."
+      if [[ -z $gen_models ]]; then
+        echo "ship: warning — no generator model family detected (set PAPERCLIP_GENERATOR_MODEL=<family>, e.g. gemini or claude, or add a 'Generator-Model: <model>' commit trailer)" >&2
+      fi
+      req_out=$(paperclip_request_approval "$issue" "$reason_summary" "$head" "$branch" 0 "$remote/$base" "$ci_passed_verified" "$gen_models" ".ci-out/summary.json" 2>&1) || true
+      approval_json=$(paperclip_check_approval "$issue" "$head" 0) || approval_json=""
+    elif [[ ${PAPERCLIP_AUTO_REQUEST_APPROVAL:-0} == 1 ]]; then
+      req_out=$(paperclip_request_approval "$issue" "$reason_summary" "$head" "$branch" "$require_human" "$remote/$base" "$ci_passed_verified" "$gen_models" ".ci-out/summary.json" 2>&1) || true
+    fi
+    if [[ -z $approval_json ]]; then
+      if [[ -n $req_out ]] && jq -e . <<<"$req_out" >/dev/null 2>&1; then
+        req_status=$(jq -r '.status // ""' <<<"$req_out")
+        if [[ $req_status == "ESCALATED_TO_HUMAN" || $req_status == "ERROR" ]]; then
+          req_detail=$(jq -r '(.judge_result.decision.rationale // .judge_result.rationale // (.judge_result.decision.reasons // [] | join("; ")) // .error // "")' <<<"$req_out")
+          echo "ship: Paperclip request-approval status=$req_status${req_detail:+ ($req_detail)}" >&2
+        fi
+      fi
+      human_flag=""
+      [[ $require_human == 1 ]] && human_flag=" --force-human"
+      ci_flag=""
+      [[ $ci_passed_verified == "true" ]] && ci_flag=" --ci-passed"
+      gen_flag=""
+      if [[ $require_human == 0 ]]; then
+        if [[ -n $gen_models ]]; then
+          gen_flag=" --generator-model \"${gen_models%%,*}\""
+        else
+          gen_flag=" --generator-model <family>"
+        fi
+      fi
+      die "Paperclip approval required for $issue (commit ${head:0:12}, require_human=$require_human) before 'task autoship' can proceed. Request approval via: aiops-harness paperclip request-approval $issue --reason \"$reason_summary\" --commit-sha $head --branch \"$branch\"$ci_flag$gen_flag$human_flag --env ${PAPERCLIP_ENV:-stage} — then re-run 'task autoship' once approved in Paperclip."
+    fi
+  fi
+  approver_principal=$(jq -r '.approver_principal // ""' <<<"$approval_json")
+  approver_type=$(jq -r '.approver_type // "human"' <<<"$approval_json")
+  consent_id=$(jq -r '.consent_id // ""' <<<"$approval_json")
+  echo "ship: Paperclip approval verified for $issue (type=$approver_type, approver=$approver_principal, consent=$consent_id)"
+  paperclip_approval_note="Paperclip Approval: task=$issue, approver_type=$approver_type, consent_id=$consent_id, approver=$approver_principal"
+fi
+
+LEFTHOOK=0 git push -u "$remote" HEAD
+forge_post_status "$head" success signoff "ship: local ci-full green" \
+  || die "signoff post failed"
+
 if [[ $review_mode == required ]]; then
   model=$(jq -r .reviewer.model "$state_dir/$key.json")
   round=$(jq -r '"\(.round)/\(.max_rounds)"' "$state_dir/$key.json")
   diff_sha=$(jq -r .diff_sha256 "$state_dir/$key.json")
-  issue=$(jq -r '.issue // empty' "$state_dir/$key.json")
   forge_post_status "$head" success review "Independent review PASS (round $round, $model, diff ${diff_sha:0:12})" \
     || die "review post failed"
 fi
 
 body=$(mktemp); trap 'rm -f "$body"' EXIT
 {
+  if [[ -n $issue ]]; then
+    if ci_is_paperclip_issue "$issue"; then
+      printf 'Closes: %s\n\n' "$issue"
+    elif [[ $(ci_issue_forge) == github ]] && ci_split_forge; then
+      # Split mode: the issue lives on GitHub, so name it cross-repo; the Gitea merge template carries
+      # the PR body into the merge commit and GitHub closes it when the mirror lands on dev (G1).
+      printf 'Closes %s#%s\n\n' "$(ci_enter_issue_forge && forge_repo)" "$issue"
+    else
+      printf 'Closes #%s\n\n' "$issue"
+    fi
+  fi
   [[ $review_mode == required ]] && cat "$state_dir/$key.md" && echo
   cat .ci-out/summary.md
+  if [[ -n $paperclip_approval_note ]]; then
+    echo
+    printf '%s\n' "$paperclip_approval_note"
+  fi
   if [[ -f $sync_state ]] && [[ $(jq -r .status "$sync_state") == resolved ]] \
      && git merge-base --is-ancestor "$(jq -r .merge_commit "$sync_state")" HEAD 2>/dev/null; then
     echo; echo "### Conflict resolution (aidoc-local-flow-ci sync, class $(jq -r .class "$sync_state"))"; echo
@@ -95,13 +198,6 @@ body=$(mktemp); trap 'rm -f "$body"' EXIT
     if [[ $(jq '.one_sided | length' "$sync_state") -gt 0 ]]; then
       echo; echo "One-sided: $(jq -r '.one_sided | join(", ")' "$sync_state") — $(jq -r '.justification // ""' "$sync_state")"
     fi
-  fi
-  if [[ -n $issue ]]; then
-    # Split mode: the issue lives on GitHub, so name it cross-repo; the Gitea merge template carries
-    # the PR body into the merge commit and GitHub closes it when the mirror lands on dev (G1).
-    if [[ $(ci_issue_forge) == github ]] && ci_split_forge; then
-      printf '\nCloses %s#%s\n' "$(ci_enter_issue_forge && forge_repo)" "$issue"
-    else printf '\nCloses #%s\n' "$issue"; fi
   fi
 } >"$body"
 
@@ -146,4 +242,8 @@ if [[ $auto == 1 ]]; then
   forge_merge_auto "$num" "$method"
   echo "ship: auto-merge armed (--$method) — merges into $base when all required statuses are green"
 fi
-echo "ship: $branch signed off at ${head:0:12}${issue:+ (closes #$issue)}"
+issue_suffix=""
+if [[ -n $issue ]]; then
+  if ci_is_paperclip_issue "$issue"; then issue_suffix=" (closes $issue)"; else issue_suffix=" (closes #$issue)"; fi
+fi
+echo "ship: $branch signed off at ${head:0:12}${issue_suffix}"

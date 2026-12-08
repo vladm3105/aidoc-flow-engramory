@@ -1,0 +1,238 @@
+# SLICE-17_24x7-production-hardening.graph.yaml — Layer 08 Graph Slice
+
+schema_version: 2.0-graph
+slice_id: IPLAN-17_24x7-production-hardening
+initiative_ref: INIT-17_24x7-production-hardening
+metadata:
+  author: Antigravity + Operator
+  created_date: '2026-12-06'
+  last_updated: '2026-12-06'
+  status: Completed
+  framework_version: 0.96.25
+  description: Machine-executable DAG and SAGA rollback for PLAN-027 Phase 4 (CHG-017 / pc-task-1454)
+  layer: 08_IPLAN
+  flow: sdd_to_code
+  flow_code: SDD2C
+  tdd_consistency:
+    status: complete
+    coverage_percentage: 85
+nodes:
+- id: CHG-017
+  type: change_request
+  title: "24x7 Production Hardening: SSE Event Gateway, Retention, Rate Limits & OTLP (PLAN-027 TASK-4 / pc-task-1454)"
+  properties:
+    change_level: C2
+    flow_code: SDD2C
+    status: Completed
+    execution_status: DONE
+    files_to_touch:
+    - docs/archive/CHG-017/SPEC-01_access_surface_v1.8.yaml
+    - docs/archive/CHG-017/SPEC-02_memory_store_v1.3.yaml
+    - docs/archive/CHG-017/SPEC-06_ports_portability_v1.5.yaml
+    - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
+    - docs/sdd/06_SPEC/SPEC-02_memory_store.yaml
+    - docs/sdd/06_SPEC/SPEC-06_ports_portability.yaml
+    - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
+    - docs/sdd/08_IPLAN/IPLAN-17_24x7-production-hardening.swf.yaml
+    - docs/sdd/09_CHG/CHG-017_24x7-production-hardening.yaml
+    - docs/sdd/graph/SLICE-17_24x7-production-hardening.graph.yaml
+    - db/migrations/0015_retention_and_audit_hygiene.sql
+    - db/migrations/down/0015_retention_and_audit_hygiene.sql
+    - src/engramory/ports/cache.py
+    - src/engramory/core/circuit_breaker.py
+    - src/engramory/core/memory_cache.py
+    - src/engramory/core/otel.py
+    - src/engramory/core/repository.py
+    - src/engramory/adapters/dev/cache_valkey.py
+    - src/engramory/adapters/dev/graph_neo4j.py
+    - src/engramory/adapters/dev/llm_litellm.py
+    - src/engramory/access/surface.py
+    - src/engramory/workers/distillation.py
+    - src/engramory/workers/runner.py
+    - src/engramory/mcp/server.py
+    - docs/ARCHITECTURE.md
+    - docs/OBSERVABILITY.md
+    - tests/test_migrations.py
+    - tests/unit/test_plan027_phase4_unit.py
+    - tests/perf/test_24x7_load.py
+- id: TDD.01.04.d400
+  type: test_fixture
+  title: "TDD-01/02/06 Verification Contract for Event-Driven SSE Relay, Migration 0015 Retention, Circuit Breakers & OTLP"
+  properties:
+    test_file: tests/perf/test_24x7_load.py
+- id: TASK.08.17.a001
+  type: task_action
+  title: "Phase 4-1: SDD Archive, SPEC-01/02/06 Bumps & CHG-017/IPLAN-17/SLICE-17"
+  action: apply_patch
+  target_file: docs/sdd/09_CHG/CHG-017_24x7-production-hardening.yaml
+  target_files: &id001
+  - docs/archive/CHG-017/SPEC-01_access_surface_v1.8.yaml
+  - docs/archive/CHG-017/SPEC-02_memory_store_v1.3.yaml
+  - docs/archive/CHG-017/SPEC-06_ports_portability_v1.5.yaml
+  - docs/sdd/06_SPEC/SPEC-01_access_surface.yaml
+  - docs/sdd/06_SPEC/SPEC-02_memory_store.yaml
+  - docs/sdd/06_SPEC/SPEC-06_ports_portability.yaml
+  - docs/sdd/08_IPLAN/IPLAN-00_index.yaml
+  - docs/sdd/08_IPLAN/IPLAN-17_24x7-production-hardening.swf.yaml
+  - docs/sdd/09_CHG/CHG-017_24x7-production-hardening.yaml
+  - docs/sdd/graph/SLICE-17_24x7-production-hardening.graph.yaml
+  depends_on: []
+  command: task sdd:check
+  compensation: git checkout 90932c8 -- docs/sdd/ && rm -rf docs/archive/CHG-017
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id001
+- id: TASK.08.17.a001_rollback
+  type: task_action
+  title: Rollback Phase 4-1 SDD Archive & CHG-017 Artifacts
+  action: run_script
+  target_file: docs/sdd/09_CHG/CHG-017_24x7-production-hardening.yaml
+  target_files: *id001
+  command: git checkout 90932c8 -- docs/sdd/ && rm -rf docs/archive/CHG-017
+  properties:
+    saga_step: compensate_task_a001
+- id: TASK.08.17.a002
+  type: task_action
+  title: "Phase 4-2: Migration 0015, Circuit Breakers, OTLP Telemetry & Valkey Helpers"
+  action: apply_patch
+  target_file: src/engramory/core/circuit_breaker.py
+  target_files: &id002
+  - db/migrations/0015_retention_and_audit_hygiene.sql
+  - db/migrations/down/0015_retention_and_audit_hygiene.sql
+  - src/engramory/ports/cache.py
+  - src/engramory/core/circuit_breaker.py
+  - src/engramory/core/memory_cache.py
+  - src/engramory/core/otel.py
+  - src/engramory/core/repository.py
+  - src/engramory/adapters/dev/cache_valkey.py
+  - src/engramory/adapters/dev/graph_neo4j.py
+  - src/engramory/adapters/dev/llm_litellm.py
+  depends_on:
+  - TASK.08.17.a001
+  command: uv run pytest -q tests/unit/test_no_vendor_imports.py tests/test_migrations.py tests/unit/test_plan027_phase4_unit.py
+  compensation: git checkout 90932c8 -- db/migrations/ src/engramory/ports/ src/engramory/core/ src/engramory/adapters/
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id002
+- id: TASK.08.17.a002_rollback
+  type: task_action
+  title: Rollback Phase 4-2 Migrations/Core/Adapters
+  action: run_script
+  target_file: src/engramory/core/circuit_breaker.py
+  target_files: *id002
+  command: git checkout 90932c8 -- db/migrations/ src/engramory/ports/ src/engramory/core/ src/engramory/adapters/
+  properties:
+    saga_step: compensate_task_a002
+- id: TASK.08.17.a003
+  type: task_action
+  title: "Phase 4-3: Wire SSE Relay, Rate Limits, Health Probes, Retention & Telemetry Across Surface/Workers/MCP"
+  action: apply_patch
+  target_file: src/engramory/mcp/server.py
+  target_files: &id003
+  - src/engramory/access/surface.py
+  - src/engramory/workers/distillation.py
+  - src/engramory/workers/runner.py
+  - src/engramory/mcp/server.py
+  depends_on:
+  - TASK.08.17.a002
+  command: uv run pytest -q tests/unit/ tests/security/
+  compensation: git checkout 90932c8 -- src/engramory/access/ src/engramory/workers/ src/engramory/mcp/
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id003
+- id: TASK.08.17.a003_rollback
+  type: task_action
+  title: Rollback Phase 4-3 Surface/Workers/MCP
+  action: run_script
+  target_file: src/engramory/mcp/server.py
+  target_files: *id003
+  command: git checkout 90932c8 -- src/engramory/access/ src/engramory/workers/ src/engramory/mcp/
+  properties:
+    saga_step: compensate_task_a003
+- id: TASK.08.17.a004
+  type: task_action
+  title: "Phase 4-4: Docs Sync, Unit/Migration & Live PG18/Valkey 24x7 Load Tests"
+  action: apply_patch
+  target_file: tests/perf/test_24x7_load.py
+  target_files: &id004
+  - docs/ARCHITECTURE.md
+  - docs/OBSERVABILITY.md
+  - tests/test_migrations.py
+  - tests/unit/test_plan027_phase4_unit.py
+  - tests/perf/test_24x7_load.py
+  depends_on:
+  - TASK.08.17.a003
+  command: task doctor && task check && task sdd:check && task ci
+  compensation: git checkout 90932c8 -- docs/ARCHITECTURE.md docs/OBSERVABILITY.md tests/
+  properties:
+    session: 1
+    execution_status: DONE
+    target_files: *id004
+- id: TASK.08.17.a004_rollback
+  type: task_action
+  title: Rollback Phase 4-4 Docs & Tests
+  action: run_script
+  target_file: tests/perf/test_24x7_load.py
+  target_files: *id004
+  command: git checkout 90932c8 -- docs/ARCHITECTURE.md docs/OBSERVABILITY.md tests/
+  properties:
+    saga_step: compensate_task_a004
+edges:
+- from: CHG-017
+  to: TASK.08.17.a001
+  relation: authorized_by
+  notes: CHG-017 authorizes Phase 4-1 SDD archive, spec updates, and CHG-017 baseline
+- from: CHG-017
+  to: TASK.08.17.a002
+  relation: authorized_by
+  notes: CHG-017 authorizes Phase 4-2 Migration 0015, circuit breakers, OTLP telemetry, and Valkey helpers
+- from: CHG-017
+  to: TASK.08.17.a003
+  relation: authorized_by
+  notes: CHG-017 authorizes Phase 4-3 SSE relay, rate limits, health probes, and worker retention
+- from: CHG-017
+  to: TASK.08.17.a004
+  relation: authorized_by
+  notes: CHG-017 authorizes Phase 4-4 docs sync and unit + 24x7 load/soak tests
+- from: TASK.08.17.a002
+  to: TASK.08.17.a001
+  relation: verifies
+  properties:
+    verification_type: preflight_attestation
+- from: TASK.08.17.a003
+  to: TASK.08.17.a002
+  relation: verifies
+  properties:
+    verification_type: preflight_attestation
+- from: TASK.08.17.a004
+  to: TASK.08.17.a003
+  relation: verifies
+  properties:
+    verification_type: preflight_attestation
+- from: TASK.08.17.a001
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.17.a002
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.17.a003
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.17.a004
+  to: TDD.01.04.d400
+  relation: implements
+- from: TASK.08.17.a001
+  to: TASK.08.17.a001_rollback
+  relation: compensated_by
+- from: TASK.08.17.a002
+  to: TASK.08.17.a002_rollback
+  relation: compensated_by
+- from: TASK.08.17.a003
+  to: TASK.08.17.a003_rollback
+  relation: compensated_by
+- from: TASK.08.17.a004
+  to: TASK.08.17.a004_rollback
+  relation: compensated_by

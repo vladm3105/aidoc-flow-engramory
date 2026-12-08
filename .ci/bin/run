@@ -34,14 +34,19 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "run: not inside a git repository" >&2; exit 2; }
 cd "$root" || exit 2
+# Clear git hook env vars (worktree hooks export GIT_DIR=<main>/.git/worktrees/<wt>),
+# preventing nested `git -C <tmpdir> init` calls in tests from reinitializing the parent repo.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 out="$root/.ci-out"
 force=""
 label="run"
 route=0
+no_tree_cache=0
 
 while [[ $# -gt 0 ]]; do
   case $1 in
     --force) force="--force"; shift ;;
+    --no-tree-cache) no_tree_cache=1; shift ;;
     --label) [[ -n ${2:-} ]] || { echo "run: --label needs a value" >&2; exit 2; }; label=$2; shift 2 ;;
     --route) route=1; shift ;;
     --) shift; break ;;
@@ -152,7 +157,46 @@ run_one() {
 
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 t0=$(date +%s)
+
+_is_uncacheable_check() {
+  case $1 in
+    policy|audit-trail|closure) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+use_tree_cache=0
+cache_hit=0
+cache_key=""
+cache_dir=""
+gitdir=$(git rev-parse --absolute-git-dir 2>/dev/null || echo "")
+if [[ ${CI_TREE_CACHE:-0} == 1 && $no_tree_cache == 0 \
+      && ${GITHUB_ACTIONS:-} != true && ${GITEA_ACTIONS:-} != true && -n $gitdir ]]; then
+  if [[ -z $(git status --porcelain -- . ':(exclude).ci-out' 2>/dev/null) ]] && head_tree=$(git rev-parse --verify -q "HEAD^{tree}" 2>/dev/null); then
+    use_tree_cache=1
+    sorted_tasks=$(printf '%s\n' "${tasks[@]}" | sort | tr '\n' ' ')
+    mb_sha=$(ci_merge_base 2>/dev/null || echo none)
+    mf_sha=$(ci_sha256 <"$(ci_dir)/MANIFEST.sha256" 2>/dev/null || echo none)
+    cfg_sha=$(ci_sha256 <"$root/.ci-config" 2>/dev/null || echo none)
+    cache_key=$(printf 'tree=%s\nmb=%s\ntasks=%s\nrouting=%s\nrmode=%s\naff=%s\nmf=%s\ncfg=%s\nbase=%s\ndel=%s\nchg=%s\n' \
+      "$head_tree" "$mb_sha" "$sorted_tasks" "${CI_ROUTING:-on}" "$routing_mode" "$affected" \
+      "$mf_sha" "$cfg_sha" "$(ci_base_branch)" "${ALLOW_TEST_DELETION:-0}" "${AIOPS_CHG_ID:-}" | ci_sha256)
+    cache_dir="$gitdir/aidoc-ci/last-pass/$cache_key"
+    if [[ -f "$cache_dir/passed" && "$(cat "$cache_dir/passed" 2>/dev/null)" == "$cache_key" ]]; then
+      cache_hit=1
+    fi
+  fi
+fi
+
 for t in "${tasks[@]}"; do
+  key=${t//:/__}
+  if [[ $cache_hit == 1 ]] && ! _is_uncacheable_check "$t" && [[ -f "$cache_dir/logs/$key.json" ]]; then
+    [[ -f "$cache_dir/logs/$key.log" ]] && cp "$cache_dir/logs/$key.log" "$out/logs/$key.log"
+    if jq -c 'if .status == "pass" then .status = "cached" | .duration_s = 0 else . end' \
+        "$cache_dir/logs/$key.json" >"$out/logs/$key.json" 2>/dev/null; then
+      continue
+    fi
+  fi
   if [[ -n ${CI_JOBS:-} ]] && (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
     while (( $(jobs -rp | wc -l) >= CI_JOBS )); do wait -n; done
   fi
@@ -195,6 +239,18 @@ jq -s \
     telemetry: { traceparent: $trace, chg_id: $chg, agent_instance_id: $inst },
     checks: $c }' "$out"/logs/*.json >"$out/summary.json"
 
+_diag_py=""
+if [[ -x "$root/.venv/bin/python" ]]; then
+  _diag_py="$root/.venv/bin/python"
+elif [[ -n "${AIOPS_HARNESS_ROOT:-}" && -x "${AIOPS_HARNESS_ROOT}/.venv/bin/python" ]]; then
+  _diag_py="${AIOPS_HARNESS_ROOT}/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  _diag_py="python3"
+fi
+if [[ -n "$_diag_py" ]]; then
+  "$_diag_py" -m aiops_harness.ci.diagnostics --summary "$out/summary.json" --out "$out/findings.json" --repo-root "$root" >/dev/null 2>&1 || true
+fi
+
 ci_telemetry_emit
 
 {
@@ -225,6 +281,21 @@ for t in $(jq -r '.failed[]' "$out/summary.json"); do
   tail -n "$tail_lines" "$out/logs/$key.log"
 done
 status=$(jq -r .status "$out/summary.json")
+if [[ $status == pass && $use_tree_cache == 1 && -n $cache_dir ]] && [[ -z $(git status --porcelain -- . ':(exclude).ci-out' 2>/dev/null) ]]; then
+  cache_parent=$(dirname "$cache_dir")
+  mkdir -p "$cache_parent"
+  tmp_cache="$cache_parent/.tmp.$cache_key.$$"
+  rm -rf "$tmp_cache"
+  mkdir -p "$tmp_cache/logs"
+  cp -a "$out/logs/." "$tmp_cache/logs/"
+  printf '%s\n' "$cache_key" >"$tmp_cache/passed"
+  rm -rf "$cache_dir"
+  mv "$tmp_cache" "$cache_dir"
+  # Retain at most 20 most recent tree-SHA cache snapshots per worktree.
+  while IFS= read -r stale_dir; do
+    [[ -n $stale_dir ]] && rm -rf "$stale_dir"
+  done < <(ls -dt "$cache_parent"/*/ 2>/dev/null | tail -n +21 || true)
+fi
 echo "ROUTING: $routing_mode — $routing_reason${skipped_svcs:+ (skipped services: ${skipped_svcs% })}"
 echo "RESULT: $status  (details: .ci-out/summary.json)"
 [[ $status == pass ]]
