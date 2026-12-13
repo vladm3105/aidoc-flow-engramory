@@ -26,8 +26,6 @@ on:
     branches: ["dev", "staging", "main"]
     tags: ['v*']
   workflow_dispatch:
-  pull_request:
-    branches: ["staging", "main"]
   # OPT-IN SMART ROUTING (enablement: ADOPTING §4): uncomment to run detect-changes
   # + routed jobs on PRs. NEVER add paths: or paths-ignore: here — an untriggered
   # required check blocks the PR forever. pr-mode installs: a live pull_request
@@ -91,9 +89,6 @@ jobs:
   verify:
     runs-on: [self-hosted, ci, ephemeral]  # self-hosted only; install.sh --runner sets the labels
     timeout-minutes: 60
-    outputs:
-      reuse_hit: ${{ steps.reuse.outputs.hit }}
-      reused_sha: ${{ steps.reuse.outputs.reused_sha }}
     env:
       GITLEAKS_LOG_OPTS: "--all"      # full-history secret scan on the server
       CI_ROUTING: "off"               # server always runs every check (no change-impact skipping)
@@ -162,13 +157,31 @@ jobs:
           name: ci-results-${{ github.sha }}
           path: .ci-out/
           retention-days: 90
-      - name: Report verify success (Gitea)
+      - name: Pre-merge stale-version bump check (Gitea)
+        if: github.ref == 'refs/heads/staging' || github.base_ref == 'main' || github.event.pull_request.base.ref == 'main'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_CUTOFF_TOKEN: ${{ secrets.RELEASE_CUTOFF_TOKEN }}
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -x ".ci/bin/release-cutoff" ]; then
+            bash .ci/bin/release-cutoff --check-unbumped
+          else
+            echo "release-cutoff helper absent; skipping pre-merge bump check"
+          fi
+      - name: Attest verify (Gitea)
         env:
           TOKEN: ${{ github.token }}
           PR_SHA: ${{ github.event.pull_request.head.sha }}
           FALLBACK_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           SERVER: ${{ github.server_url }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REUSE_HIT: ${{ steps.reuse.outputs.hit }}
+          REUSED_SHA: ${{ steps.reuse.outputs.reused_sha }}
+          VERIFY_ATTESTATION_PRIVATE_KEY: ${{ secrets.VERIFY_ATTESTATION_PRIVATE_KEY }}
+          ATTEST_KEY_ID: ${{ vars.VERIFY_ATTESTATION_KEY_ID }}
         run: |
           SHA="${PR_SHA:-$FALLBACK_SHA}"
           cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/curl-auth.XXXXXX")
@@ -180,6 +193,97 @@ jobs:
             -d '{"state":"success","context":"verify","description":"server verification passed"}' \
             "$SERVER/api/v1/repos/$REPO/statuses/$SHA") || exit 1
           test "$code" = 201 || exit 1
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            parse_cfg() { sed -n "s/^[[:space:]]*${1}=//p" .ci-config 2>/dev/null | head -n1 | tr -d '\r"' | tr -d "'"; }
+            BASE_CFG=$(parse_cfg BASE_BRANCH); BASE_CFG="${BASE_CFG:-dev}"
+            PROMO_CFG=$(parse_cfg PROMOTION_BRANCHES)
+            REVIEW_CFG=$(parse_cfg REVIEW); REVIEW_CFG="${REVIEW_CFG:-off}"
+            CFG_KEY_ID=$(parse_cfg VERIFY_ATTESTATION_KEY_ID)
+            TREE_SHA="$(git rev-parse "${FALLBACK_SHA}^{tree}")"
+            git fetch origin +refs/notes/gitea-verify:refs/notes/gitea-verify 2>/dev/null || true
+            if git notes --ref=refs/notes/gitea-verify show "$FALLBACK_SHA" >/dev/null 2>&1; then
+              echo "verify: preserving existing Ed25519 attestation for ${FALLBACK_SHA:0:12}"
+            elif [ -z "${VERIFY_ATTESTATION_PRIVATE_KEY:-}" ]; then
+              if [ -n "$PROMO_CFG" ] && [ "$REF_NAME" = "$BASE_CFG" ]; then
+                echo "::error::VERIFY_ATTESTATION_PRIVATE_KEY secret is required on ${BASE_CFG} when PROMOTION_BRANCHES='${PROMO_CFG}'" >&2
+                exit 1
+              fi
+              echo "::notice::VERIFY_ATTESTATION_PRIVATE_KEY not configured; skipping Ed25519 note emission"
+            else
+              KEY_ID="${CFG_KEY_ID:-${ATTEST_KEY_ID:-aiops-gitea-verify-v1}}"
+              VERIFIER=".ci/bin/verify-gitea-attestation"
+              [ -x "$VERIFIER" ] || { echo "::error::Missing $VERIFIER" >&2; exit 1; }
+              read_statuses() {
+                local sha_arg="$1" out="" attempt
+                for attempt in 1 2 3; do
+                  if out=$(curl -fsS -m 30 --config "$cfg" "${SERVER}/api/v1/repos/${REPO}/commits/${sha_arg}/statuses?limit=50"); then
+                    printf '%s' "$out"
+                    return 0
+                  fi
+                  echo "::warning::read_statuses retry ${attempt}/3 for ${sha_arg}" >&2
+                  sleep 2
+                done
+                echo "::error::Failed reading Gitea commit statuses for ${sha_arg}" >&2
+                return 1
+              }
+              extract_ctx() {
+                local sjson="$1" ctx="$2"
+                STATUSES_JSON="$sjson" CTX="$ctx" node -e '
+                  const arr = JSON.parse(process.env.STATUSES_JSON || "[]");
+                  const list = Array.isArray(arr) ? arr : (Array.isArray(arr.statuses) ? arr.statuses : []);
+                  list.sort((a, b) => (a.id || 0) - (b.id || 0));
+                  const m = list.filter(x => x.context === process.env.CTX).pop();
+                  process.stdout.write(m ? (m.status || m.state || "absent") : "absent");
+                '
+              }
+              SIGNOFF_STATE="absent"
+              REVIEW_STATE="absent"
+              if [ "$REUSE_HIT" = "true" ] && [ -n "${REUSED_SHA:-}" ]; then
+                reused_note=$(git notes --ref=refs/notes/gitea-verify show "$REUSED_SHA" 2>/dev/null || true)
+                if [ -n "$reused_note" ]; then
+                  SIGNOFF_STATE=$(REUSED_NOTE="$reused_note" node -e 'const j=JSON.parse(process.env.REUSED_NOTE||"{}"); process.stdout.write((j.payload&&j.payload.signoff)||"absent");' 2>/dev/null || echo "absent")
+                  REVIEW_STATE=$(REUSED_NOTE="$reused_note" node -e 'const j=JSON.parse(process.env.REUSED_NOTE||"{}"); process.stdout.write((j.payload&&j.payload.review)||"absent");' 2>/dev/null || echo "absent")
+                fi
+              fi
+              if [ "$SIGNOFF_STATE" = "absent" ] || { [ "$REVIEW_CFG" = "required" ] && [ "$REVIEW_STATE" = "absent" ]; }; then
+                STATUSES_JSON=$(read_statuses "$FALLBACK_SHA")
+                [ "$SIGNOFF_STATE" = "absent" ] && SIGNOFF_STATE=$(extract_ctx "$STATUSES_JSON" signoff)
+                [ "$REVIEW_STATE" = "absent" ] && REVIEW_STATE=$(extract_ctx "$STATUSES_JSON" review)
+                if [ "$SIGNOFF_STATE" = "absent" ] || { [ "$REVIEW_CFG" = "required" ] && [ "$REVIEW_STATE" = "absent" ]; }; then
+                  p2=$(git rev-list --parents -n1 "$FALLBACK_SHA" | cut -s -d' ' -f3)
+                  if [ -n "$p2" ]; then
+                    p2_json=$(read_statuses "$p2")
+                    [ "$SIGNOFF_STATE" = "absent" ] && SIGNOFF_STATE=$(extract_ctx "$p2_json" signoff)
+                    [ "$REVIEW_STATE" = "absent" ] && REVIEW_STATE=$(extract_ctx "$p2_json" review)
+                  fi
+                fi
+              fi
+              if [ "$REVIEW_CFG" != "required" ] && [ "$REVIEW_STATE" = "absent" ]; then
+                REVIEW_STATE="exempt"
+              fi
+              ATT_JSON=$("$VERIFIER" --sign \
+                --private-key-env VERIFY_ATTESTATION_PRIVATE_KEY \
+                --key-id "$KEY_ID" \
+                --repo "$REPO" \
+                --commit-sha "$FALLBACK_SHA" \
+                --tree-sha "$TREE_SHA" \
+                --signoff "$SIGNOFF_STATE" \
+                --review "$REVIEW_STATE")
+              pushed=0
+              for attempt in 1 2 3 4 5; do
+                git fetch origin +refs/notes/gitea-verify:refs/notes/gitea-verify 2>/dev/null || true
+                git -c user.name="gitea-actions" -c user.email="actions@aiops-flow.io" \
+                  notes --ref=refs/notes/gitea-verify add -f -m "$ATT_JSON" "$FALLBACK_SHA"
+                if git push origin refs/notes/gitea-verify; then
+                  pushed=1
+                  break
+                fi
+                echo "::warning::git push refs/notes/gitea-verify retry attempt ${attempt}/5"
+                sleep 2
+              done
+              [ "$pushed" -eq 1 ] || { echo "::error::Failed pushing refs/notes/gitea-verify after 5 attempts" >&2; exit 1; }
+            fi
+          fi
       - name: Report verify failure (Gitea)
         if: failure()
         env:
@@ -204,126 +308,225 @@ jobs:
       #   env:
       #     SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
-  attest:
-    needs: [verify]
-    if: success() && github.event_name != 'pull_request' && github.ref_type == 'branch' && (github.ref_name == 'dev' || github.ref_name == 'staging' || github.ref_name == 'main')
+  release-cutoff:
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main')
+    needs: verify
     runs-on: [self-hosted, ci, ephemeral]
-    timeout-minutes: 10
+    outputs:
+      tag_name: ${{ steps.cutoff.outputs.tag_name }}
+      rc_num: ${{ steps.cutoff.outputs.rc_num }}
+      base_version: ${{ steps.cutoff.outputs.base_version }}
+      skipped: ${{ steps.cutoff.outputs.skipped }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           fetch-depth: 0
-      - name: Emit Gitea Ed25519 verify attestation
+          persist-credentials: false
+      - name: Mint release cutoff tag and Gitea release (Gitea)
+        id: cutoff
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_CUTOFF_TOKEN: ${{ secrets.RELEASE_CUTOFF_TOKEN }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          bash .ci/bin/release-cutoff
+
+  release-tag-verify:
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    needs: verify
+    runs-on: [self-hosted, ci, ephemeral]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release tag version and green verify status (Gitea)
         env:
           TOKEN: ${{ github.token }}
-          FALLBACK_SHA: ${{ github.sha }}
+          RELEASE_CUTOFF_TOKEN: ${{ secrets.RELEASE_CUTOFF_TOKEN }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           SERVER: ${{ github.server_url }}
-          REF_NAME: ${{ github.ref_name }}
-          REUSE_HIT: ${{ needs.verify.outputs.reuse_hit }}
-          REUSED_SHA: ${{ needs.verify.outputs.reused_sha }}
-          VERIFY_ATTESTATION_PRIVATE_KEY: ${{ secrets.VERIFY_ATTESTATION_PRIVATE_KEY }}
-          ATTEST_KEY_ID: ${{ vars.VERIFY_ATTESTATION_KEY_ID }}
         run: |
-          cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/curl-attest.XXXXXX")
+          git_tok="${RELEASE_CUTOFF_TOKEN:-$TOKEN}"
+          if [ -n "$git_tok" ]; then
+            auth_b64=$(printf 'x-access-token:%s' "$git_tok" | base64 | tr -d '\n')
+            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0=http.extraheader \
+              GIT_CONFIG_VALUE_0="Authorization: Basic ${auth_b64}" \
+              git fetch --quiet origin refs/heads/main:refs/remotes/origin/main
+          else
+            git fetch --quiet origin refs/heads/main:refs/remotes/origin/main
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Release tag SHA '$GITHUB_SHA' is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          base_ver = ""
+          src = ""
+          if Path("pyproject.toml").is_file():
+              proj = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8")).get("project")
+              if isinstance(proj, dict) and isinstance(proj.get("version"), str):
+                  base_ver = proj["version"]
+                  src = "pyproject.toml"
+          if not base_ver and Path("VERSION").is_file():
+              base_ver = Path("VERSION").read_text(encoding="utf-8").strip()
+              src = "VERSION"
+          if not base_ver or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", base_ver):
+              raise SystemExit("Missing or invalid pyproject.toml [project].version / VERSION")
+          tag_ver = (os.environ.get("GITHUB_REF_NAME") or "").removeprefix("v")
+          if tag_ver != base_ver:
+              raise SystemExit(f"Release tag {tag_ver} does not match {src} {base_ver}")
+          print(f"release-tag-verify: version {tag_ver} matches {src}")
+          PY
+          cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/curl-auth.XXXXXX")
           trap 'rm -f "$cfg"' EXIT
           chmod 0600 "$cfg"
           printf 'header = "Authorization: token %s"\n' "$TOKEN" > "$cfg"
-          parse_cfg() { sed -n "s/^[[:space:]]*${1}=//p" .ci-config 2>/dev/null | head -n1 | tr -d '\r"' | tr -d "'"; }
-          BASE_CFG=$(parse_cfg BASE_BRANCH); BASE_CFG="${BASE_CFG:-dev}"
-          PROMO_CFG=$(parse_cfg PROMOTION_BRANCHES)
-          REVIEW_CFG=$(parse_cfg REVIEW); REVIEW_CFG="${REVIEW_CFG:-off}"
-          CFG_KEY_ID=$(parse_cfg VERIFY_ATTESTATION_KEY_ID)
-          TREE_SHA="$(git rev-parse "${FALLBACK_SHA}^{tree}")"
-          git fetch origin +refs/notes/gitea-verify:refs/notes/gitea-verify 2>/dev/null || true
-          if git notes --ref=refs/notes/gitea-verify show "$FALLBACK_SHA" >/dev/null 2>&1; then
-            echo "verify: preserving existing Ed25519 attestation for ${FALLBACK_SHA:0:12}"
-          elif [ -z "${VERIFY_ATTESTATION_PRIVATE_KEY:-}" ]; then
-            if [ -n "$PROMO_CFG" ] && [ "$REF_NAME" = "$BASE_CFG" ]; then
-              echo "::error::VERIFY_ATTESTATION_PRIVATE_KEY secret is required on ${BASE_CFG} when PROMOTION_BRANCHES='${PROMO_CFG}'" >&2
-              exit 1
-            fi
-            echo "::notice::VERIFY_ATTESTATION_PRIVATE_KEY not configured; skipping Ed25519 note emission"
-          else
-            KEY_ID="${CFG_KEY_ID:-${ATTEST_KEY_ID:-aiops-gitea-verify-v1}}"
-            VERIFIER=".ci/bin/verify-gitea-attestation"
-            [ -x "$VERIFIER" ] || { echo "::error::Missing $VERIFIER" >&2; exit 1; }
-            read_statuses() {
-              local sha_arg="$1" out="" attempt
-              for attempt in 1 2 3; do
-                if out=$(curl -fsS -m 30 --config "$cfg" "${SERVER}/api/v1/repos/${REPO}/commits/${sha_arg}/statuses?limit=50"); then
-                  printf '%s' "$out"
-                  return 0
-                fi
-                echo "::warning::read_statuses retry ${attempt}/3 for ${sha_arg}" >&2
-                sleep 2
-              done
-              echo "::error::Failed reading Gitea commit statuses for ${sha_arg}" >&2
-              return 1
+          STATUSES_JSON=$(curl -fsS -m 30 --config "$cfg" \
+            "${SERVER}/api/v1/repos/${REPO}/commits/${GITHUB_SHA}/statuses?limit=50")
+          STATUSES_JSON="$STATUSES_JSON" node -e '
+            const arr = JSON.parse(process.env.STATUSES_JSON || "[]");
+            const list = Array.isArray(arr) ? arr : (Array.isArray(arr.statuses) ? arr.statuses : []);
+            list.sort((a, b) => (a.id || 0) - (b.id || 0));
+            const v = list.filter((x) => x.context === "verify").pop();
+            const st = v ? (v.status || v.state || "absent") : "absent";
+            if (st !== "success") {
+              throw new Error("Expected verify=success on " + process.env.GITHUB_SHA + ", got " + st);
             }
-            extract_ctx() {
-              local sjson="$1" ctx="$2"
-              STATUSES_JSON="$sjson" CTX="$ctx" node -e '
-                const arr = JSON.parse(process.env.STATUSES_JSON || "[]");
-                const list = Array.isArray(arr) ? arr : (Array.isArray(arr.statuses) ? arr.statuses : []);
-                list.sort((a, b) => (a.id || 0) - (b.id || 0));
-                const m = list.filter(x => x.context === process.env.CTX).pop();
-                process.stdout.write(m ? (m.status || m.state || "absent") : "absent");
-              '
-            }
-            SIGNOFF_STATE="absent"
-            REVIEW_STATE="absent"
-            if [ "$REUSE_HIT" = "true" ] && [ -n "${REUSED_SHA:-}" ]; then
-              reused_note=$(git notes --ref=refs/notes/gitea-verify show "$REUSED_SHA" 2>/dev/null || true)
-              if [ -n "$reused_note" ]; then
-                SIGNOFF_STATE=$(REUSED_NOTE="$reused_note" node -e 'const j=JSON.parse(process.env.REUSED_NOTE||"{}"); process.stdout.write((j.payload&&j.payload.signoff)||"absent");' 2>/dev/null || echo "absent")
-                REVIEW_STATE=$(REUSED_NOTE="$reused_note" node -e 'const j=JSON.parse(process.env.REUSED_NOTE||"{}"); process.stdout.write((j.payload&&j.payload.review)||"absent");' 2>/dev/null || echo "absent")
-              fi
-            fi
-            if [ "$SIGNOFF_STATE" = "absent" ] || { [ "$REVIEW_CFG" = "required" ] && [ "$REVIEW_STATE" = "absent" ]; }; then
-              STATUSES_JSON=$(read_statuses "$FALLBACK_SHA")
-              [ "$SIGNOFF_STATE" = "absent" ] && SIGNOFF_STATE=$(extract_ctx "$STATUSES_JSON" signoff)
-              [ "$REVIEW_STATE" = "absent" ] && REVIEW_STATE=$(extract_ctx "$STATUSES_JSON" review)
-              if [ "$SIGNOFF_STATE" = "absent" ] || { [ "$REVIEW_CFG" = "required" ] && [ "$REVIEW_STATE" = "absent" ]; }; then
-                p2=$(git rev-list --parents -n1 "$FALLBACK_SHA" | cut -s -d' ' -f3)
-                if [ -n "$p2" ]; then
-                  p2_json=$(read_statuses "$p2")
-                  [ "$SIGNOFF_STATE" = "absent" ] && SIGNOFF_STATE=$(extract_ctx "$p2_json" signoff)
-                  [ "$REVIEW_STATE" = "absent" ] && REVIEW_STATE=$(extract_ctx "$p2_json" review)
-                fi
-              fi
-            fi
-            if [ "$REVIEW_CFG" != "required" ] && [ "$REVIEW_STATE" = "absent" ]; then
-              REVIEW_STATE="exempt"
-            fi
-            ATT_JSON=$("$VERIFIER" --sign \
-              --private-key-env VERIFY_ATTESTATION_PRIVATE_KEY \
-              --key-id "$KEY_ID" \
-              --repo "$REPO" \
-              --commit-sha "$FALLBACK_SHA" \
-              --tree-sha "$TREE_SHA" \
-              --signoff "$SIGNOFF_STATE" \
-              --review "$REVIEW_STATE")
-            pushed=0
-            for attempt in 1 2 3 4 5; do
-              git fetch origin +refs/notes/gitea-verify:refs/notes/gitea-verify 2>/dev/null || true
-              git -c user.name="gitea-actions" -c user.email="actions@aiops-flow.io" \
-                notes --ref=refs/notes/gitea-verify add -f -m "$ATT_JSON" "$FALLBACK_SHA"
-              if git push origin refs/notes/gitea-verify; then
-                pushed=1
-                break
-              fi
-              echo "::warning::git push refs/notes/gitea-verify retry attempt ${attempt}/5"
-              sleep 2
-            done
-            [ "$pushed" -eq 1 ] || { echo "::error::Failed pushing refs/notes/gitea-verify after 5 attempts" >&2; exit 1; }
-          fi
+          '
 
-  deploy:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: verify
+  publish-wheel:
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (vars.PYPI_PUBLISH_ENABLED == 'true' || github.repository == 'vladm3105/aiops-harness') &&
+      (
+        (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') && needs.release-tag-verify.result == 'success') ||
+        (github.ref == 'refs/heads/staging' && needs.release-cutoff.result == 'success' && needs.release-cutoff.outputs.rc_num != '') ||
+        (github.ref == 'refs/heads/main' && needs.release-cutoff.result == 'success')
+      )
+    needs: [verify, release-cutoff, release-tag-verify]
+    concurrency:
+      group: publish-wheel-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: [self-hosted, ci, ephemeral]
-    environment: production            # protection rules + deploy secrets live here
+    environment: release
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-      - run: echo "TODO - deploy steps"
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c  # v4.3.0
+      - name: Build transient rc or tag wheel with provenance metadata (Gitea)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_CUTOFF_TOKEN: ${{ secrets.RELEASE_CUTOFF_TOKEN }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          RELEASE_RC_NUM: ${{ needs.release-cutoff.outputs.rc_num }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          pkg_meta="$(uv run --no-sync --locked python -c 'import json, tomllib; from pathlib import Path; p=tomllib.loads(Path("pyproject.toml").read_text())["project"]; print(json.dumps({"name": p["name"], "version": p["version"]}))')"
+          base_ver="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).version)' "$pkg_meta")"
+          pkg_name="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).name)' "$pkg_meta")"
+          rc_num=""
+          target_ver="$base_ver"
+          if [ "$GITHUB_REF" = "refs/heads/staging" ]; then
+            rc_num="$RELEASE_RC_NUM"
+            if [[ ! "$rc_num" =~ ^[0-9]+$ ]]; then
+              echo "::error::Missing or non-numeric RELEASE_RC_NUM '$rc_num' on staging" >&2
+              exit 1
+            fi
+            target_ver="${base_ver}rc${rc_num}"
+          elif [ "$GITHUB_REF" = "refs/heads/main" ] || [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+              tag_ver="${GITHUB_REF_NAME#v}"
+              if [ "$tag_ver" != "$base_ver" ]; then
+                echo "::error::Tag version '$tag_ver' does not match pyproject.toml '$base_ver'" >&2
+                exit 1
+              fi
+            fi
+            git_tok="${RELEASE_CUTOFF_TOKEN:-$GITHUB_TOKEN}"
+            if [ -n "$git_tok" ]; then
+              auth_b64=$(printf 'x-access-token:%s' "$git_tok" | base64 | tr -d '\n')
+              GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0=http.extraheader \
+                GIT_CONFIG_VALUE_0="Authorization: Basic ${auth_b64}" \
+                git fetch --quiet origin refs/heads/main:refs/remotes/origin/main
+            else
+              git fetch --quiet origin refs/heads/main:refs/remotes/origin/main
+            fi
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Release SHA '$GITHUB_SHA' is not an ancestor of origin/main" >&2
+              exit 1
+            fi
+          else
+            echo "::error::Unsupported publish ref '$GITHUB_REF'" >&2
+            exit 1
+          fi
+          rm -rf dist
+          AIOPS_WHEEL_PRERELEASE_RC="$rc_num" AIOPS_BUILD_SOURCE_SHA="$GITHUB_SHA" \
+            uv build --wheel --out-dir dist
+          {
+            echo "TARGET_WHEEL_VER=$target_ver"
+            echo "WHEEL_PKG_NAME=$pkg_name"
+          } >> "$GITHUB_ENV"
+          {
+            echo "### Published Wheel Traceability"
+            echo "- \`wheel_version\`: \`$target_ver\`"
+            echo "- \`source_sha\`: \`$GITHUB_SHA\`"
+            echo "- \`ref\`: \`$GITHUB_REF\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish wheel to Gitea Private PyPI (Gitea)
+        env:
+          PYPI_PUBLISH_TOKEN: ${{ secrets.PYPI_PUBLISH_TOKEN }}
+          PYPI_USER: ${{ vars.PYPI_USER }}
+        run: |
+          if [ -z "${PYPI_PUBLISH_TOKEN:-}" ]; then
+            echo "::error::PYPI_PUBLISH_TOKEN secret is required" >&2
+            exit 1
+          fi
+          pypi_owner="${PYPI_USER:-vladm3105}"
+          pypi_url="https://gitea.int.aiops-flow.io/api/packages/${pypi_owner}/pypi"
+          pkg_norm=$(printf '%s' "${WHEEL_PKG_NAME}" | tr '[:upper:]_.' '[:lower:]--' | sed -E 's/-+/-/g')
+          cfg=$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/pypi-auth.XXXXXX")
+          pub_log=$(mktemp "${RUNNER_TEMP:-/tmp}/uv-pub.XXXXXX")
+          trap 'rm -f "$cfg" "$pub_log"' EXIT
+          printf 'user = "%s:%s"\n' "$pypi_owner" "$PYPI_PUBLISH_TOKEN" > "$cfg"
+          simple_html=$(curl -sS -m 20 --config "$cfg" "${pypi_url}/simple/${pkg_norm}/" 2>/dev/null || true)
+          whl_file=""
+          for w in dist/*.whl; do
+            [ -e "$w" ] || continue
+            whl_file=$(basename "$w")
+            break
+          done
+          if [ -n "$whl_file" ] && [ -n "$simple_html" ] && printf '%s' "$simple_html" | grep -Fq "$whl_file"; then
+            echo "publish-wheel: $whl_file (${TARGET_WHEEL_VER}) already present in Gitea PyPI; skipping idempotently"
+            exit 0
+          fi
+          export UV_PUBLISH_USERNAME="$pypi_owner"
+          export UV_PUBLISH_PASSWORD="$PYPI_PUBLISH_TOKEN"
+          if ! uv publish --publish-url "$pypi_url" dist/*.whl >"$pub_log" 2>&1; then
+            cat "$pub_log" >&2
+            recheck_html=$(curl -sS -m 20 --config "$cfg" "${pypi_url}/simple/${pkg_norm}/" 2>/dev/null || true)
+            if [ -n "$whl_file" ] && [ -n "$recheck_html" ] && printf '%s' "$recheck_html" | grep -Fq "$whl_file"; then
+              echo "publish-wheel: $whl_file already published concurrently (verified in PyPI index); treating as idempotent"
+              exit 0
+            fi
+            exit 1
+          fi
+          cat "$pub_log"

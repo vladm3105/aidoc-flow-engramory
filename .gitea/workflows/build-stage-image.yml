@@ -1,0 +1,1261 @@
+name: Build and publish immutable Stage OCI image
+
+'on':
+  push:
+    branches:
+      - "dev"
+    tags:
+      - "v*-rc.*"
+      - "v*"
+  workflow_call:
+    inputs:
+      image_name:
+        description: "Image name under vladm3105/ in Gitea OCI registry"
+        required: true
+        type: string
+      dockerfile:
+        description: "Path to Dockerfile relative to build context"
+        required: false
+        type: string
+        default: "Dockerfile"
+      context:
+        description: "Docker build context directory"
+        required: false
+        type: string
+        default: "."
+      target:
+        description: "Optional Docker multi-stage build target (--opt target=...)"
+        required: false
+        type: string
+        default: ""
+      stage_stack:
+        description: "Target directory under platform-stage-ops/stacks/"
+        required: false
+        type: string
+        default: ""
+      compose_file:
+        description: "Compose filename inside stacks/<stage_stack>/"
+        required: false
+        type: string
+        default: "compose.yaml"
+      service_name:
+        description: "Optional service name inside compose file"
+        required: false
+        type: string
+        default: ""
+      use_pypi_secret:
+        description: "Mount GITEA_PYPI_READ_TOKEN via BuildKit --secret id=gitea_pypi_read"
+        required: false
+        type: boolean
+        default: false
+      deploy_class:
+        description: "Stage deployment class (stateless, stateful, trust_root, or infra)"
+        required: false
+        type: string
+        default: "class1"
+      wave:
+        description: "Release train deployment wave ordering (0, 1, or 2)"
+        required: false
+        type: string
+        default: "2"
+      emit_deploy:
+        description: "Emit an idempotent Paperclip DEPLOY request after image push"
+        required: false
+        type: boolean
+        default: true
+      force_build:
+        description: "Bypass runtime path filter and force OCI image build"
+        required: false
+        type: boolean
+        default: false
+      dagger_module:
+        description: "Socketless Dagger module repository URL for CI image builds"
+        required: false
+        type: string
+        default: "https://gitea.int.aiops-flow.io/vladm3105/platform-dagger.git"
+      dagger_module_ref:
+        description: "Git ref for the reusable Dagger module"
+        required: false
+        type: string
+        default: "dev"
+    outputs:
+      build_needed:
+        description: "Whether runtime-affecting paths changed and an image was built"
+        value: ${{ jobs.build.outputs.build_needed }}
+      image_digest_ref:
+        description: "Immutable @sha256: image reference pushed to Gitea registry"
+        value: ${{ jobs.build.outputs.image_digest_ref }}
+      git_sha:
+        description: "Full commit SHA stamped into OCI revision label"
+        value: ${{ jobs.build.outputs.git_sha }}
+      release_tag:
+        description: "Mutable source tag paired with the immutable digest (dev-<sha8>, v*-rc.*, or v*)"
+        value: ${{ jobs.build.outputs.release_tag }}
+      deploy_task_id:
+        description: "Emitted Paperclip DEPLOY task ID (empty when emission gate is off)"
+        value: ${{ jobs.emit-deploy.outputs.deploy_task_id }}
+      sbom_file:
+        description: "CycloneDX SBOM filename emitted alongside the image"
+        value: ${{ jobs.build.outputs.sbom_file }}
+      cosign_signed:
+        description: "Whether private-mesh Cosign signature & CycloneDX SBOM attestation succeeded"
+        value: ${{ jobs.build.outputs.cosign_signed }}
+      images_json:
+        description: "JSON array of built OCI image descriptors and deploy metadata"
+        value: ${{ jobs.build.outputs.images_json }}
+
+jobs:
+  build:
+    runs-on: [self-hosted, ci, build]
+    timeout-minutes: 30
+    outputs:
+      build_needed: ${{ steps.filter.outputs.build_needed }}
+      image_digest_ref: ${{ steps.meta_out.outputs.image_digest_ref }}
+      git_sha: ${{ steps.meta_out.outputs.git_sha }}
+      release_tag: ${{ steps.meta_out.outputs.release_tag }}
+      image_name: ${{ steps.meta_out.outputs.image_name }}
+      stage_stack: ${{ steps.meta_out.outputs.stage_stack }}
+      compose_file: ${{ steps.meta_out.outputs.compose_file }}
+      service_name: ${{ steps.meta_out.outputs.service_name }}
+      deploy_class: ${{ steps.meta_out.outputs.deploy_class }}
+      wave: ${{ steps.meta_out.outputs.wave }}
+      emit_deploy: ${{ steps.meta_out.outputs.emit_deploy }}
+      sbom_file: ${{ steps.meta_out.outputs.sbom_file }}
+      cosign_signed: ${{ steps.meta_out.outputs.cosign_signed }}
+      images_json: ${{ steps.meta_out.outputs.images_json }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Filter non-runtime path changes
+        id: filter
+        env:
+          INPUT_FORCE_BUILD: ${{ inputs.force_build }}
+          GITHUB_BEFORE_SHA: ${{ github.event.before || '' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          NON_RUNTIME_PREFIXES = (
+              ".ci/",
+              ".agents/",
+              ".aidoc/",
+              ".github/",
+              ".gitea/",
+              "docs/",
+              "plans/",
+              "tests/",
+              ".unified-test-suite/",
+          )
+          NON_RUNTIME_FILES = frozenset({
+              ".ci-config",
+              "AGENTS.md",
+              "README.md",
+              "lefthook.yml",
+          })
+          NON_RUNTIME_BASENAME_PREFIXES = (
+              ".lychee",
+              ".gitleaks",
+              ".markdownlint",
+              ".yamllint",
+              ".semgrep",
+          )
+
+          def is_non_runtime_path(raw_path: str) -> bool:
+              p = raw_path.strip().removeprefix("./")
+              if not p:
+                  return True
+              if p.startswith(NON_RUNTIME_PREFIXES):
+                  return True
+              if p in NON_RUNTIME_FILES:
+                  return True
+              base = p.rsplit("/", 1)[-1]
+              if base.startswith(NON_RUNTIME_BASENAME_PREFIXES):
+                  return True
+              if p.endswith(".md"):
+                  return True
+              return False
+
+          def write_output(build_needed: bool, skip_reason: str = "") -> None:
+              val = "true" if build_needed else "false"
+              out_path = os.environ.get("GITHUB_OUTPUT", "")
+              if out_path:
+                  with open(out_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"build_needed={val}\n")
+                      if skip_reason:
+                          fh.write(f"skip_reason={skip_reason}\n")
+              print(f"runtime-filter: build_needed={val}" + (f" reason={skip_reason}" if skip_reason else ""))
+
+          force = os.environ.get("INPUT_FORCE_BUILD", "").strip().lower() == "true"
+          ref = os.environ.get("GITHUB_REF", "").strip()
+          before_sha = os.environ.get("GITHUB_BEFORE_SHA", "").strip()
+          head_sha = os.environ.get("GITHUB_SHA", "").strip() or "HEAD"
+
+          if force:
+              write_output(True, "force_build")
+              sys.exit(0)
+          if ref.startswith("refs/tags/v"):
+              write_output(True, "release_tag")
+              sys.exit(0)
+          if not before_sha or before_sha == "0" * 40:
+              write_output(True, "missing_before_sha")
+              sys.exit(0)
+
+          diff_cmd = ["git", "diff", "--name-only", f"{before_sha}..{head_sha}"]
+          res = subprocess.run(diff_cmd, capture_output=True, text=True, check=False)
+          if res.returncode != 0:
+              write_output(True, "diff_unavailable")
+              sys.exit(0)
+
+          changed = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+          if not changed:
+              write_output(True, "empty_diff_fail_closed")
+              sys.exit(0)
+
+          if all(is_non_runtime_path(path) for path in changed):
+              write_output(False, "non_runtime_only")
+          else:
+              write_output(True, "runtime_changed")
+          PY
+
+      - name: Build, scan, SBOM, and push immutable OCI image
+        id: meta_out
+        if: steps.filter.outputs.build_needed == 'true'
+        env:
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
+          INPUT_DOCKERFILE: ${{ inputs.dockerfile }}
+          INPUT_CONTEXT: ${{ inputs.context }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_STAGE_STACK: ${{ inputs.stage_stack }}
+          INPUT_COMPOSE_FILE: ${{ inputs.compose_file }}
+          INPUT_SERVICE_NAME: ${{ inputs.service_name }}
+          INPUT_USE_PYPI_SECRET: ${{ inputs.use_pypi_secret }}
+          INPUT_DEPLOY_CLASS: ${{ inputs.deploy_class }}
+          INPUT_WAVE: ${{ inputs.wave }}
+          INPUT_EMIT_DEPLOY: ${{ inputs.emit_deploy }}
+          INPUT_DAGGER_MODULE: ${{ inputs.dagger_module }}
+          INPUT_DAGGER_MODULE_REF: ${{ inputs.dagger_module_ref }}
+          INPUT_DAGGER_RUNNER_HOST: ${{ secrets.DAGGER_RUNNER_HOST || vars.DAGGER_RUNNER_HOST }}
+          DAGGER_CLIENT_ROLE: ${{ vars.DAGGER_CLIENT_ROLE || 'ci-build' }}
+          DAGGER_RUNNER_CA: ${{ secrets.DAGGER_RUNNER_CA }}
+          DAGGER_RUNNER_CI_CERT: ${{ secrets.DAGGER_RUNNER_CI_CERT }}
+          DAGGER_RUNNER_CI_KEY: ${{ secrets.DAGGER_RUNNER_CI_KEY }}
+          DAGGER_RUNNER_CERT: ${{ secrets.DAGGER_RUNNER_CERT }}
+          DAGGER_RUNNER_KEY: ${{ secrets.DAGGER_RUNNER_KEY }}
+          INPUT_BUILDKIT_HOST: ${{ secrets.BUILDKIT_HOST || vars.BUILDKIT_HOST }}
+          GITEA_PYPI_READ_TOKEN: ${{ secrets.PYPI_READ_TOKEN || secrets.GITEA_PYPI_READ_TOKEN }}
+          REGISTRY_TOKEN: ${{ secrets.STAGE_REGISTRY_PUSH_TOKEN || github.token }}
+          REGISTRY_USER: ${{ github.repository_owner }}
+          GIT_AUTH_TOKEN: ${{ secrets.RELEASE_CUTOFF_TOKEN || github.token }}
+          COSIGN_SIGN_MODE: ${{ vars.COSIGN_SIGN_MODE || 'warn' }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD || '' }}
+          COSIGN_KMS_URI: ${{ secrets.COSIGN_KMS_URI || vars.COSIGN_KMS_URI }}
+        run: |
+          set -euo pipefail
+          unset DOCKER_HOST
+          export DAGGER_CLOUD_TOKEN=""
+          export DAGGER_NO_NAG=1
+          DAGGER_RUNNER_HOST="${INPUT_DAGGER_RUNNER_HOST:-${DAGGER_RUNNER_HOST:-}}"
+          BUILDKIT_HOST="${INPUT_BUILDKIT_HOST:-${BUILDKIT_HOST:-}}"
+          export DAGGER_RUNNER_HOST BUILDKIT_HOST
+
+          case "${DAGGER_RUNNER_HOST:-}${BUILDKIT_HOST:-}" in
+            *docker.sock*)
+              echo "::error::Docker socket mounts are forbidden; configure rootless Dagger/BuildKit mTLS" >&2
+              exit 1
+              ;;
+          esac
+
+          REPO_NAME="${GITHUB_REPOSITORY##*/}"
+          DAGGER_MODULE="${INPUT_DAGGER_MODULE:-https://gitea.int.aiops-flow.io/vladm3105/platform-dagger.git}"
+          DAGGER_MODULE_REF="${INPUT_DAGGER_MODULE_REF:-dev}"
+
+          resolve_dockerfile_path() {
+            local ctx="${1:-.}"
+            local df="${2:-Dockerfile}"
+            ctx="${ctx#./}"
+            ctx="${ctx%/}"
+            df="${df#./}"
+            if [ -n "$ctx" ] && [ "$ctx" != "." ] && [[ "$df" != /* ]]; then
+              if [ -f "${ctx}/${df}" ]; then
+                printf '%s\n' "${ctx}/${df}"
+              elif [ "$df" = "$ctx" ] || [[ "$df" == "${ctx}/"* ]]; then
+                printf '%s\n' "$df"
+              else
+                printf '%s\n' "${ctx}/${df}"
+              fi
+            else
+              printf '%s\n' "$df"
+            fi
+          }
+
+          if [ -z "${REGISTRY_TOKEN:-}" ]; then
+            echo "::error::Registry push credential missing" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
+          else
+            SHORT_SHA="${GITHUB_SHA:0:8}"
+            RELEASE_TAG="dev-${SHORT_SHA}"
+          fi
+
+          tmp_dir=$(umask 077 && mktemp -d "${RUNNER_TEMP:-/tmp}/oci-build.XXXXXX")
+          docker_cfg="$tmp_dir/docker-config"
+          mkdir -p "$docker_cfg"
+          chmod 0700 "$docker_cfg"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          export REGISTRY_AUTH_USER="${REGISTRY_USER:-vladm3105}"
+          export REGISTRY_AUTH_PASS="${REGISTRY_TOKEN}"
+          export DOCKER_CFG_DIR="$docker_cfg"
+          python3 - <<'PY'
+          import base64, json, os
+          from pathlib import Path
+          tok = base64.b64encode(
+              f"{os.environ['REGISTRY_AUTH_USER']}:{os.environ['REGISTRY_AUTH_PASS']}".encode("utf-8")
+          ).decode("ascii")
+          cfg = {"auths": {"gitea.int.aiops-flow.io": {"auth": tok}}}
+          cfg_file = Path(os.environ["DOCKER_CFG_DIR"]) / "config.json"
+          cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+          os.chmod(cfg_file, 0o600)
+          PY
+          unset REGISTRY_AUTH_USER REGISTRY_AUTH_PASS
+
+          rm -f sbom.cyclonedx.json sbom-*.cyclonedx.json sbom.cdx.json
+          sbom_tmp="$tmp_dir/sbom.cdx.json"
+          rm -f "$sbom_tmp"
+          export SYFT_SOURCE_IMAGE_MAX_LAYER_SIZE="${SYFT_SOURCE_IMAGE_MAX_LAYER_SIZE:-8GB}"
+
+          run_vuln_scans() {
+            local sbom_path="$1"
+            if [ ! -s "$sbom_path" ]; then
+              echo "::error::Syft CycloneDX SBOM was not produced" >&2
+              exit 1
+            fi
+            if ! command -v osv-scanner >/dev/null 2>&1; then
+              echo "::error::osv-scanner is required to scan SBOM before push" >&2
+              exit 1
+            fi
+            if ! command -v trivy >/dev/null 2>&1; then
+              echo "::error::trivy is required to scan SBOM before push" >&2
+              exit 1
+            fi
+            local osv_rc=0
+            local osv_json="$tmp_dir/osv-results.json"
+            osv-scanner scan source --format json -L "$sbom_path" > "$osv_json" || osv_rc=$?
+            if [ "$osv_rc" -eq 1 ]; then
+              python3 - "$osv_json" <<'PY'
+          import json, sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          def norm_eco(val: str) -> str:
+              s = str(val or "").strip().lower()
+              if s.startswith("debian:") and "." in s.split(":", 1)[1]:
+                  prefix, ver = s.split(":", 1)
+                  return f"{prefix}:{ver.split('.', 1)[0]}"
+              return s
+
+          def aff_matches_pkg(aff: dict, pkg_eco: str, pkg_name: str) -> bool:
+              ap = aff.get("package") or {}
+              ap_eco = norm_eco(ap.get("ecosystem") or "")
+              ap_name = str(ap.get("name") or "").strip().lower()
+              if ap_eco and pkg_eco and ap_eco != pkg_eco:
+                  return False
+              if ap_name and pkg_name and ap_name != pkg_name:
+                  return False
+              return True
+
+          def is_fixed_for_pkg(v: dict, pkg_eco: str, pkg_name: str) -> bool:
+              allowed_types = {"GIT"} if pkg_eco == "git" else {"ECOSYSTEM", "SEMVER"}
+              for aff in v.get("affected") or []:
+                  if not aff_matches_pkg(aff, pkg_eco, pkg_name):
+                      continue
+                  for rng in aff.get("ranges") or []:
+                      rtype = str(rng.get("type") or "").strip().upper()
+                      if rtype and rtype not in allowed_types:
+                          continue
+                      if any(isinstance(ev, dict) and ev.get("fixed") for ev in (rng.get("events") or [])):
+                          return True
+              return False
+
+          def is_high_or_crit_vuln(v: dict, pkg_eco: str, pkg_name: str) -> bool:
+              db_sev = str((v.get("database_specific") or {}).get("severity") or "").strip().upper()
+              if db_sev in {"CRITICAL", "HIGH"}:
+                  return True
+              for aff in v.get("affected") or []:
+                  if not aff_matches_pkg(aff, pkg_eco, pkg_name):
+                      continue
+                  urg = str((aff.get("ecosystem_specific") or {}).get("urgency") or "").strip().lower()
+                  if urg in {"high", "critical"}:
+                      return True
+              return False
+
+          def group_is_high_or_crit(sev_raw: str, group_vulns: list[dict], pkg_eco: str, pkg_name: str) -> bool:
+              s = str(sev_raw or "").strip()
+              if s:
+                  try:
+                      return float(s) >= 7.0
+                  except ValueError:
+                      up = s.upper()
+                      if up in {"CRITICAL", "HIGH"}:
+                          return True
+                      if up in {"MEDIUM", "MODERATE", "LOW", "NONE"}:
+                          return False
+                      return True  # fail closed on unrecognized non-numeric severity
+              return any(is_high_or_crit_vuln(v, pkg_eco, pkg_name) for v in group_vulns)
+
+          blocking = []
+          advisory_count = 0
+          for res in data.get("results") or []:
+              for pkg in res.get("packages") or []:
+                  pkg_meta = pkg.get("package") or {}
+                  pkg_eco = norm_eco(pkg_meta.get("ecosystem") or "")
+                  pkg_name = str(pkg_meta.get("name") or "").strip().lower()
+                  pkg_label = f"{pkg_meta.get('ecosystem', '')}/{pkg_meta.get('name', '')}@{pkg_meta.get('version', '')}"
+                  vuln_by_id = {str(v.get("id") or ""): v for v in (pkg.get("vulnerabilities") or [])}
+                  for grp in pkg.get("groups") or []:
+                      ids = [str(i) for i in (grp.get("ids") or [])]
+                      g_vulns = [vuln_by_id[i] for i in ids if i in vuln_by_id]
+                      fixed = any(is_fixed_for_pkg(v, pkg_eco, pkg_name) for v in g_vulns)
+                      if fixed and group_is_high_or_crit(str(grp.get("max_severity") or ""), g_vulns, pkg_eco, pkg_name):
+                          blocking.append(f"{pkg_label}: {','.join(ids)}")
+                      else:
+                          advisory_count += 1
+
+          if blocking:
+              for item in blocking:
+                  print(f"::error::osv-scanner fixed CRITICAL/HIGH finding: {item}", file=sys.stderr)
+              sys.exit(1)
+          print(f"osv-scanner: 0 fixed CRITICAL/HIGH findings; {advisory_count} advisory unfixed/low-medium findings")
+          PY
+            elif [ "$osv_rc" -ne 0 ] && [ "$osv_rc" -ne 128 ]; then
+              echo "::error::osv-scanner failed with exit code $osv_rc" >&2
+              exit "$osv_rc"
+            fi
+            trivy sbom --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed "$sbom_path"
+          }
+
+          validate_digest_ref() {
+            local ref="$1"
+            local digest_re='^gitea\.int\.aiops-flow\.io/vladm3105/[a-z0-9._-]+:[a-zA-Z0-9._-]+@sha256:[0-9a-f]{64}$'
+            if [[ ! "$ref" =~ $digest_re ]]; then
+              echo "::error::Invalid immutable @sha256: digest ref: '$ref'" >&2
+              exit 1
+            fi
+          }
+
+          COSIGN_SIGNED="false"
+          sign_and_attest_oci_image() {
+            local digest_ref="$1"
+            local sbom_path="$2"
+            local rev_sha="${3:-$GITHUB_SHA}"
+            local sign_mode="${COSIGN_SIGN_MODE:-warn}"
+            case "$sign_mode" in
+              off)
+                echo "::notice::Cosign signing disabled (COSIGN_SIGN_MODE=off)"
+                COSIGN_SIGNED="false"
+                return 0
+                ;;
+              warn|enforce) ;;
+              *)
+                echo "::error::Invalid COSIGN_SIGN_MODE '$sign_mode' (expected off|warn|enforce)" >&2
+                exit 1
+                ;;
+            esac
+
+            export COSIGN_EXPERIMENTAL=0
+            local kms_uri="${COSIGN_KMS_URI:-}"
+            local kms_lower
+            kms_lower=$(printf '%s' "$kms_uri" | tr '[:upper:]' '[:lower:]')
+            case "$kms_lower" in
+              *sigstore.dev*|*fulcio*|*rekor*)
+                echo "::error::Public Sigstore Fulcio/Rekor URIs are forbidden for private-mesh OCI images: $kms_uri" >&2
+                exit 1
+                ;;
+            esac
+
+            local cosign_key_ref=""
+            if [ -n "$kms_uri" ]; then
+              cosign_key_ref="$kms_uri"
+            elif [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+              cosign_key_ref="$tmp_dir/cosign.key"
+              (umask 077 && printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$cosign_key_ref")
+              chmod 0600 "$cosign_key_ref"
+            else
+              if [ "$sign_mode" = "enforce" ]; then
+                echo "::error::COSIGN_KMS_URI or COSIGN_PRIVATE_KEY is required when COSIGN_SIGN_MODE=enforce" >&2
+                exit 1
+              fi
+              echo "::warning::Cosign signing skipped (neither COSIGN_KMS_URI nor COSIGN_PRIVATE_KEY set; COSIGN_SIGN_MODE=warn)" >&2
+              COSIGN_SIGNED="false"
+              return 0
+            fi
+
+            if ! command -v cosign >/dev/null 2>&1; then
+              rm -f "$tmp_dir/cosign.key"
+              if [ "$sign_mode" = "enforce" ]; then
+                echo "::error::cosign binary is required when COSIGN_SIGN_MODE=enforce" >&2
+                exit 1
+              fi
+              echo "::warning::cosign binary missing; skipping signature/attestation (COSIGN_SIGN_MODE=warn)" >&2
+              COSIGN_SIGNED="false"
+              return 0
+            fi
+
+            local repo_digest="${IMAGE_REPO}@${digest_ref#*@}"
+            local sign_rc=0
+            DOCKER_CONFIG="$docker_cfg" cosign sign --yes --tlog-upload=false \
+              --key "$cosign_key_ref" \
+              -a "org.opencontainers.image.revision=${rev_sha}" \
+              -a "org.opencontainers.image.version=${RELEASE_TAG}" \
+              -a "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              "$repo_digest" || sign_rc=$?
+            if [ "$sign_rc" -eq 0 ]; then
+              DOCKER_CONFIG="$docker_cfg" cosign attest --yes --tlog-upload=false \
+                --key "$cosign_key_ref" \
+                --type cyclonedx \
+                --predicate "$sbom_path" \
+                "$repo_digest" || sign_rc=$?
+            fi
+            rm -f "$tmp_dir/cosign.key"
+            if [ "$sign_rc" -ne 0 ]; then
+              if [ "$sign_mode" = "enforce" ]; then
+                echo "::error::Cosign sign/attest failed for ${repo_digest}" >&2
+                exit 1
+              fi
+              echo "::warning::Cosign sign/attest failed for ${repo_digest} (COSIGN_SIGN_MODE=warn)" >&2
+              COSIGN_SIGNED="false"
+              return 0
+            fi
+            COSIGN_SIGNED="true"
+          }
+
+          DIGEST_REF=""
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            target_ancestry_branch="main"
+            if [[ "${GITHUB_REF:-}" == refs/tags/v*-rc.* ]]; then
+              target_ancestry_branch="staging"
+            fi
+            git_tok="${GIT_AUTH_TOKEN:-}"
+            if [ -n "$git_tok" ]; then
+              git_b64=$(printf 'x-access-token:%s' "$git_tok" | base64 | tr -d '\n')
+              GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0=http.extraheader \
+                GIT_CONFIG_VALUE_0="Authorization: Basic ${git_b64}" \
+                git fetch --quiet origin "refs/heads/${target_ancestry_branch}:refs/remotes/origin/${target_ancestry_branch}"
+            else
+              git fetch --quiet origin "refs/heads/${target_ancestry_branch}:refs/remotes/origin/${target_ancestry_branch}"
+            fi
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" "origin/${target_ancestry_branch}"; then
+              echo "::error::Release tag SHA '${GITHUB_SHA}' is not an ancestor of origin/${target_ancestry_branch}" >&2
+              exit 1
+            fi
+            cat > "$tmp_dir/oci_alias.py" <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          ACCEPT_HDR = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+
+
+          def _git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+
+          def _reg_request(method: str, url: str, headers: dict[str, str], body: bytes | None = None, auth_hdr: str = ""):
+              hdrs = dict(headers)
+              if auth_hdr:
+                  hdrs["Authorization"] = auth_hdr
+              req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+              except urllib.error.HTTPError as err:
+                  return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
+
+
+          def _authed_reg(method: str, url: str, headers: dict[str, str], reg_user: str, reg_tok: str, body: bytes | None = None):
+              basic = base64.b64encode(f"{reg_user}:{reg_tok}".encode("utf-8")).decode("ascii")
+              st, hdrs, data = _reg_request(method, url, headers, body, f"Basic {basic}")
+              if st == 401:
+                  www = hdrs.get("www-authenticate") or ""
+                  realm_m = re.search(r'realm="([^"]+)"', www)
+                  if realm_m:
+                      params = {k: m.group(1) for k in ("service", "scope") if (m := re.search(rf'{k}="([^"]+)"', www))}
+                      tok_url = f"{realm_m.group(1)}?{urllib.parse.urlencode(params)}" if params else realm_m.group(1)
+                      tst, _, tdata = _reg_request("GET", tok_url, {}, None, f"Basic {basic}")
+                      if tst == 200:
+                          td = json.loads(tdata.decode("utf-8"))
+                          tok = td.get("token") or td.get("access_token") or ""
+                          if tok:
+                              st, hdrs, data = _reg_request(method, url, headers, body, f"Bearer {tok}")
+              return st, hdrs, data
+
+
+          def find_alias() -> int:
+              head_sha = os.environ["GITHUB_SHA"]
+              server = os.environ.get("GITHUB_SERVER_URL", "").rstrip("/")
+              repo = os.environ.get("GITHUB_REPOSITORY", "")
+              git_tok = os.environ.get("GIT_AUTH_TOKEN", "")
+              reg_user = os.environ.get("REGISTRY_USER") or "vladm3105"
+              reg_tok = os.environ.get("REGISTRY_TOKEN", "")
+              image_path = os.environ["IMAGE_REPO_PATH"]
+
+              head_tree = _git("rev-parse", f"{head_sha}^{{tree}}")
+              candidates = [head_sha]
+              frontier = [head_sha]
+              for _hop in range(2):
+                  next_frontier: list[str] = []
+                  for node in frontier:
+                      parents = _git("rev-list", "--parents", "-n1", node).split()[1:]
+                      for parent in parents[:2]:
+                          if parent not in candidates and _git("rev-parse", f"{parent}^{{tree}}") == head_tree:
+                              candidates.append(parent)
+                              next_frontier.append(parent)
+                  frontier = next_frontier
+
+              verified_ci = False
+              if server and repo and git_tok:
+                  for cand in candidates:
+                      st, _, raw = _reg_request(
+                          "GET",
+                          f"{server}/api/v1/repos/{repo}/commits/{cand}/statuses?limit=50",
+                          {"Accept": "application/json"},
+                          None,
+                          f"token {git_tok}",
+                      )
+                      if st != 200:
+                          continue
+                      payload = json.loads(raw.decode("utf-8"))
+                      items = payload if isinstance(payload, list) else (payload.get("statuses") or [])
+                      items.sort(key=lambda x: x.get("id") or 0)
+                      ver_items = [x for x in items if x.get("context") == "verify"]
+                      if ver_items and (ver_items[-1].get("status") or ver_items[-1].get("state")) == "success":
+                          verified_ci = True
+                          break
+              if not verified_ci:
+                  print("::error::RC tag SHA has no green verify=success status on HEAD or tree-identical parent", file=sys.stderr)
+                  return 1
+
+              reg_host = os.environ.get("OCI_REGISTRY_BASE", "https://gitea.int.aiops-flow.io").rstrip("/")
+              reg_base = f"{reg_host}/v2/{image_path}"
+              for cand in candidates:
+                  for prefix in ("dev", "sha"):
+                      st, hdrs, m_bytes = _authed_reg("GET", f"{reg_base}/manifests/{prefix}-{cand[:8]}", {"Accept": ACCEPT_HDR}, reg_user, reg_tok)
+                      if st != 200:
+                          continue
+                      ctype = (hdrs.get("content-type") or "").split(";")[0].strip()
+                      m_digest = (hdrs.get("docker-content-digest") or "").strip()
+                      m_doc = json.loads(m_bytes.decode("utf-8"))
+                      leaf_doc = m_doc
+                      if isinstance(m_doc.get("manifests"), list) and m_doc["manifests"]:
+                          first_dig = m_doc["manifests"][0].get("digest", "")
+                          lst, _, lbytes = _authed_reg("GET", f"{reg_base}/manifests/{first_dig}", {"Accept": ACCEPT_HDR}, reg_user, reg_tok)
+                          if lst == 200:
+                              leaf_doc = json.loads(lbytes.decode("utf-8"))
+                      cfg_digest = (leaf_doc.get("config") or {}).get("digest", "")
+                      if not cfg_digest:
+                          continue
+                      bst, _, bbytes = _authed_reg("GET", f"{reg_base}/blobs/{cfg_digest}", {"Accept": "application/json"}, reg_user, reg_tok)
+                      if bst != 200:
+                          continue
+                      cfg_doc = json.loads(bbytes.decode("utf-8"))
+                      labels = (cfg_doc.get("config") or {}).get("Labels") or {}
+                      if labels.get("org.opencontainers.image.revision") != cand:
+                          continue
+                      print(json.dumps({
+                          "src_digest": m_digest,
+                          "content_type": ctype,
+                          "manifest_b64": base64.b64encode(m_bytes).decode("ascii"),
+                          "resolved_sha": cand,
+                      }))
+                      return 0
+              return 0
+
+
+          def put_alias() -> int:
+              reg_user = os.environ.get("REGISTRY_USER") or "vladm3105"
+              reg_tok = os.environ.get("REGISTRY_TOKEN", "")
+              reg_host = os.environ.get("OCI_REGISTRY_BASE", "https://gitea.int.aiops-flow.io").rstrip("/")
+              url = f"{reg_host}/v2/{os.environ['IMAGE_REPO_PATH']}/manifests/{os.environ['IMAGE_TARGET_TAG']}"
+              body = Path(os.environ["MANIFEST_PATH"]).read_bytes()
+              st, rh, _ = _authed_reg("PUT", url, {"Content-Type": os.environ["SRC_CTYPE"]}, reg_user, reg_tok, body)
+              if st not in (200, 201):
+                  print(f"::error::OCI manifest PUT failed with HTTP {st}", file=sys.stderr)
+                  return 1
+              dig = (rh.get("docker-content-digest") or "").strip()
+              print(dig)
+              return 0
+
+
+          if __name__ == "__main__":
+              cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+              if cmd == "find":
+                  raise SystemExit(find_alias())
+              if cmd == "put":
+                  raise SystemExit(put_alias())
+              raise SystemExit(2)
+          PY
+          fi
+
+          STAGE_IMAGES_PLAN="$tmp_dir/stage-images-plan.tsv"
+          REPO_NAME="$REPO_NAME" \
+          INPUT_IMAGE_NAME="${INPUT_IMAGE_NAME:-}" \
+          INPUT_DOCKERFILE="${INPUT_DOCKERFILE:-}" \
+          INPUT_CONTEXT="${INPUT_CONTEXT:-}" \
+          INPUT_TARGET="${INPUT_TARGET:-}" \
+          INPUT_STAGE_STACK="${INPUT_STAGE_STACK:-}" \
+          INPUT_COMPOSE_FILE="${INPUT_COMPOSE_FILE:-}" \
+          INPUT_SERVICE_NAME="${INPUT_SERVICE_NAME:-}" \
+          INPUT_USE_PYPI_SECRET="${INPUT_USE_PYPI_SECRET:-false}" \
+          INPUT_DEPLOY_CLASS="${INPUT_DEPLOY_CLASS:-}" \
+          INPUT_WAVE="${INPUT_WAVE:-}" \
+          INPUT_EMIT_DEPLOY="${INPUT_EMIT_DEPLOY:-true}" \
+          STAGE_IMAGES_PLAN="$STAGE_IMAGES_PLAN" \
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          def as_bool_str(val: object, default: bool) -> str:
+              if val is None or val == "":
+                  return "true" if default else "false"
+              if isinstance(val, bool):
+                  return "true" if val else "false"
+              s = str(val).strip().lower()
+              return "true" if s in {"1", "true", "yes", "on"} else "false"
+
+          repo_name = os.environ["REPO_NAME"]
+          cfg_path = Path(".aidoc/stage-images.json")
+          if cfg_path.is_file():
+              raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+              if not isinstance(raw, list) or not raw:
+                  raise SystemExit("::error::.aidoc/stage-images.json must be a non-empty JSON array")
+              items = raw
+          else:
+              img_name = (os.environ.get("INPUT_IMAGE_NAME") or repo_name).strip()
+              items = [
+                  {
+                      "image_name": img_name,
+                      "dockerfile": os.environ.get("INPUT_DOCKERFILE") or "Dockerfile",
+                      "context": os.environ.get("INPUT_CONTEXT") or ".",
+                      "target": os.environ.get("INPUT_TARGET") or "",
+                      "stage_stack": os.environ.get("INPUT_STAGE_STACK") or repo_name,
+                      "compose_file": os.environ.get("INPUT_COMPOSE_FILE") or "compose.yaml",
+                      "service_name": os.environ.get("INPUT_SERVICE_NAME") or img_name,
+                      "use_pypi_secret": os.environ.get("INPUT_USE_PYPI_SECRET") or "false",
+                      "deploy_class": os.environ.get("INPUT_DEPLOY_CLASS") or "stateless",
+                      "wave": os.environ.get("INPUT_WAVE") or "1",
+                      "emit_deploy": os.environ.get("INPUT_EMIT_DEPLOY") or "true",
+                  }
+              ]
+
+          rows: list[str] = []
+          for idx, spec in enumerate(items):
+              if not isinstance(spec, dict):
+                  raise SystemExit(f"::error::stage-images.json entry #{idx} must be a JSON object")
+              img_name = str(spec.get("image_name") or "").strip()
+              if not img_name:
+                  raise SystemExit(f"::error::stage-images.json entry #{idx} missing image_name")
+              df = str(spec.get("dockerfile") or "Dockerfile").strip()
+              ctx = str(spec.get("context") or ".").strip()
+              tgt = str(spec.get("target") or "").strip()
+              stack = str(spec.get("stage_stack") or repo_name).strip()
+              cfile = str(spec.get("compose_file") or "compose.yaml").strip()
+              svc = str(spec.get("service_name") or img_name).strip()
+              use_pypi = as_bool_str(spec.get("use_pypi_secret"), False)
+              dclass = str(spec.get("deploy_class") or "stateless").strip()
+              wave = str(spec.get("wave") if spec.get("wave") not in (None, "") else "1").strip()
+              emit_dep = as_bool_str(spec.get("emit_deploy"), True)
+              fields = [img_name, df, ctx, tgt, stack, cfile, svc, use_pypi, dclass, wave, emit_dep]
+              if any("\x1f" in f or "\n" in f or "\r" in f for f in fields):
+                  raise SystemExit(f"::error::Invalid delimiter character in stage-images.json entry '{img_name}'")
+              rows.append("\x1f".join(fields))
+
+          Path(os.environ["STAGE_IMAGES_PLAN"]).write_text("\n".join(rows) + "\n", encoding="utf-8")
+          PY
+
+          BUILT_IMAGES_JSONL="$tmp_dir/built-images.jsonl"
+          : > "$BUILT_IMAGES_JSONL"
+          FIRST_IMAGE_DIGEST_REF=""
+          FIRST_RESOLVED_SHA="$GITHUB_SHA"
+          FIRST_IMAGE_NAME=""
+          FIRST_STAGE_STACK=""
+          FIRST_COMPOSE_FILE=""
+          FIRST_SERVICE_NAME=""
+          FIRST_DEPLOY_CLASS=""
+          FIRST_WAVE=""
+          ANY_EMIT_DEPLOY="false"
+          ALL_COSIGN_SIGNED="true"
+
+          while IFS=$'\x1f' read -r IMAGE_NAME DOCKERFILE BUILD_CONTEXT BUILD_TARGET STAGE_STACK COMPOSE_FILE SERVICE_NAME USE_PYPI_SECRET DEPLOY_CLASS WAVE ITEM_EMIT_DEPLOY; do
+            [ -n "${IMAGE_NAME:-}" ] || continue
+            if [[ ! "$IMAGE_NAME" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+              echo "::error::Invalid image_name '$IMAGE_NAME'" >&2
+              exit 1
+            fi
+            DOCKERFILE_PATH=$(resolve_dockerfile_path "$BUILD_CONTEXT" "$DOCKERFILE")
+            DAGGER_DOCKERFILE="${DOCKERFILE#./}"
+            ctx_clean="${BUILD_CONTEXT#./}"
+            ctx_clean="${ctx_clean%/}"
+            if [ -n "$ctx_clean" ] && [ "$ctx_clean" != "." ] && [[ "$DAGGER_DOCKERFILE" == "${ctx_clean}/"* ]] && [ ! -f "${ctx_clean}/${DAGGER_DOCKERFILE}" ]; then
+              DAGGER_DOCKERFILE="${DAGGER_DOCKERFILE#"${ctx_clean}/"}"
+            fi
+            if [ ! -f "$DOCKERFILE_PATH" ]; then
+              echo "::error::Dockerfile not found: $DOCKERFILE_PATH" >&2
+              exit 1
+            fi
+
+            IMAGE_REPO="gitea.int.aiops-flow.io/vladm3105/${IMAGE_NAME}"
+            IMAGE_REF="${IMAGE_REPO}:${RELEASE_TAG}"
+            pypi_secret=""
+            if [ "$USE_PYPI_SECRET" = "true" ]; then
+              if [ -z "${GITEA_PYPI_READ_TOKEN:-}" ]; then
+                echo "::error::PYPI_READ_TOKEN (or GITEA_PYPI_READ_TOKEN) secret is required when use_pypi_secret=true" >&2
+                exit 1
+              fi
+              pypi_secret="$tmp_dir/gitea-pypi-read-${IMAGE_NAME}.token"
+              umask 077
+              printf '%s' "$GITEA_PYPI_READ_TOKEN" > "$pypi_secret"
+            fi
+
+            rm -f "$sbom_tmp"
+            DIGEST_REF=""
+            RESOLVED_BUILD_SHA="${GITHUB_SHA}"
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              alias_meta=$(IMAGE_REPO_PATH="${IMAGE_REPO#*/}" IMAGE_TARGET_TAG="${RELEASE_TAG}" \
+                python3 "$tmp_dir/oci_alias.py" find)
+              if [ -n "$alias_meta" ]; then
+                command -v syft >/dev/null 2>&1 || {
+                  echo "::error::syft is required to generate CycloneDX SBOM" >&2
+                  exit 1
+                }
+                src_digest=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["src_digest"])' "$alias_meta")
+                src_ctype=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["content_type"])' "$alias_meta")
+                RESOLVED_BUILD_SHA=$(python3 -c 'import json,sys,os; print(json.loads(sys.argv[1]).get("resolved_sha") or os.environ["GITHUB_SHA"])' "$alias_meta")
+                manifest_tmp="$tmp_dir/alias-manifest-${IMAGE_NAME}.json"
+                python3 -c 'import base64,json,sys; open(sys.argv[2],"wb").write(base64.b64decode(json.loads(sys.argv[1])["manifest_b64"]))' "$alias_meta" "$manifest_tmp"
+                DOCKER_CONFIG="$docker_cfg" syft "registry:${IMAGE_REPO}@${src_digest}" -o "cyclonedx-json=${sbom_tmp}"
+                run_vuln_scans "$sbom_tmp"
+                alias_digest=$(IMAGE_REPO_PATH="${IMAGE_REPO#*/}" IMAGE_TARGET_TAG="${RELEASE_TAG}" \
+                  SRC_CTYPE="$src_ctype" MANIFEST_PATH="$manifest_tmp" python3 "$tmp_dir/oci_alias.py" put)
+                DIGEST_REF="${IMAGE_REPO}:${RELEASE_TAG}@${alias_digest}"
+                validate_digest_ref "$DIGEST_REF"
+              else
+                echo "::notice::No existing dev-<sha8> digest matched; falling back to build+scan for ${IMAGE_NAME}:${RELEASE_TAG}"
+              fi
+            fi
+
+            if [ -n "$DIGEST_REF" ]; then
+              :
+            elif [ -z "${BUILD_TARGET:-}" ] && [ -n "${DAGGER_RUNNER_HOST:-}" ] && command -v dagger >/dev/null 2>&1; then
+              command -v syft >/dev/null 2>&1 || {
+                echo "::error::syft is required to generate CycloneDX SBOM" >&2
+                exit 1
+              }
+              export _EXPERIMENTAL_DAGGER_RUNNER_HOST="$DAGGER_RUNNER_HOST"
+              if [ -n "${DAGGER_RUNNER_CI_CERT:-}" ] || [ -n "${DAGGER_RUNNER_CI_KEY:-}" ]; then
+                if [ -z "${DAGGER_RUNNER_CI_CERT:-}" ] || [ -z "${DAGGER_RUNNER_CI_KEY:-}" ]; then
+                  echo "::error::DAGGER_RUNNER_CI_CERT and DAGGER_RUNNER_CI_KEY must both be set when configuring CI Dagger mTLS" >&2
+                  exit 1
+                fi
+                eff_dagger_cert="$DAGGER_RUNNER_CI_CERT"
+                eff_dagger_key="$DAGGER_RUNNER_CI_KEY"
+              else
+                eff_dagger_cert="${DAGGER_RUNNER_CERT:-}"
+                eff_dagger_key="${DAGGER_RUNNER_KEY:-}"
+              fi
+              if [ -n "${DAGGER_RUNNER_CA:-}" ] \
+                 && [ -n "$eff_dagger_cert" ] \
+                 && [ -n "$eff_dagger_key" ]; then
+                tls_dir="$tmp_dir/dagger-tls"
+                mkdir -p "$tls_dir"
+                chmod 0700 "$tls_dir"
+                printf '%s\n' "$DAGGER_RUNNER_CA" > "$tls_dir/ca.crt"
+                printf '%s\n' "$eff_dagger_cert" > "$tls_dir/client.crt"
+                printf '%s\n' "$eff_dagger_key" > "$tls_dir/client.key"
+                chmod 0600 "$tls_dir/ca.crt" "$tls_dir/client.crt" "$tls_dir/client.key"
+                export DAGGER_RUNNER_TLS_CA="$tls_dir/ca.crt"
+                export DAGGER_RUNNER_TLS_CERT="$tls_dir/client.crt"
+                export DAGGER_RUNNER_TLS_KEY="$tls_dir/client.key"
+              fi
+              # platform-dagger build-and-push enforces SBOM + Trivy/OSV scan inside Dagger before push.
+              dagger_args=(
+                call
+                -m "${DAGGER_MODULE}@${DAGGER_MODULE_REF}"
+                build-and-push
+                --source "$BUILD_CONTEXT"
+                --dockerfile "$DAGGER_DOCKERFILE"
+                --image-ref "$IMAGE_REF"
+                --revision "${RESOLVED_BUILD_SHA}"
+                --source-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+                --version "${RELEASE_TAG}"
+                --registry-user "${REGISTRY_USER:-vladm3105}"
+                --registry-token env:REGISTRY_TOKEN
+                --scan-before-push
+              )
+              if [ -n "$pypi_secret" ]; then
+                dagger_args+=(--pypi-secret "file:${pypi_secret}")
+              fi
+              DIGEST_REF=$(dagger "${dagger_args[@]}" | tr -d '[:space:]')
+              validate_digest_ref "$DIGEST_REF"
+              DOCKER_CONFIG="$docker_cfg" syft "registry:${DIGEST_REF}" -o "cyclonedx-json=${sbom_tmp}"
+              if [ ! -s "$sbom_tmp" ]; then
+                echo "::error::Syft CycloneDX SBOM was not produced" >&2
+                exit 1
+              fi
+            elif [ -n "${BUILDKIT_HOST:-}" ] && command -v buildctl >/dev/null 2>&1; then
+              command -v syft >/dev/null 2>&1 || {
+                echo "::error::syft is required to generate CycloneDX SBOM" >&2
+                exit 1
+              }
+              df_dir=$(dirname "$DOCKERFILE_PATH")
+              df_name=$(basename "$DOCKERFILE_PATH")
+              oci_tar="$tmp_dir/image-${IMAGE_NAME}.oci.tar"
+              meta_file="$tmp_dir/buildkit-metadata-${IMAGE_NAME}.json"
+              bk_tls=()
+              if [ -f /etc/buildkit/client/ca.pem ]; then
+                bk_tls=(
+                  --tlscacert /etc/buildkit/client/ca.pem
+                  --tlscert /etc/buildkit/client/client.pem
+                  --tlskey /etc/buildkit/client/client.key
+                )
+              fi
+              bk_common=(
+                --addr "$BUILDKIT_HOST"
+                "${bk_tls[@]}"
+                build
+                --frontend dockerfile.v0
+                --local "context=${BUILD_CONTEXT}"
+                --local "dockerfile=${df_dir}"
+                --opt "filename=${df_name}"
+                --opt "label:org.opencontainers.image.revision=${RESOLVED_BUILD_SHA}"
+                --opt "label:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+                --opt "label:org.opencontainers.image.version=${RELEASE_TAG}"
+              )
+              if [ -n "${BUILD_TARGET:-}" ]; then
+                bk_common+=(--opt "target=${BUILD_TARGET}")
+              fi
+              if [ -n "$pypi_secret" ]; then
+                bk_common+=(--secret "id=gitea_pypi_read,src=${pypi_secret}")
+              fi
+              # Build local OCI archive and pass SBOM/OSV/Trivy gates BEFORE pushing to Stage registry.
+              DOCKER_CONFIG="$docker_cfg" buildctl "${bk_common[@]}" \
+                --output "type=oci,dest=${oci_tar}"
+              syft "oci-archive:${oci_tar}" -o "cyclonedx-json=${sbom_tmp}"
+              run_vuln_scans "$sbom_tmp"
+
+              DOCKER_CONFIG="$docker_cfg" buildctl "${bk_common[@]}" \
+                --output "type=image,name=${IMAGE_REF},push=true" \
+                --metadata-file "$meta_file"
+              digest=$(python3 -c \
+                'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' \
+                "$meta_file")
+              DIGEST_REF="${IMAGE_REF}@${digest}"
+              validate_digest_ref "$DIGEST_REF"
+            else
+              if [ -n "${BUILD_TARGET:-}" ]; then
+                echo "::error::BuildKit (BUILDKIT_HOST + buildctl) is required when target='${BUILD_TARGET}' is set" >&2
+              else
+                echo "::error::Socketless rootless Dagger (DAGGER_RUNNER_HOST) or BuildKit (BUILDKIT_HOST) is required" >&2
+              fi
+              exit 1
+            fi
+
+            sign_and_attest_oci_image "$DIGEST_REF" "$sbom_tmp" "$RESOLVED_BUILD_SHA"
+            if [ -z "$FIRST_IMAGE_DIGEST_REF" ]; then
+              cp "$sbom_tmp" sbom.cyclonedx.json
+            fi
+            cp "$sbom_tmp" "sbom-${IMAGE_NAME}.cyclonedx.json"
+
+            if [ -z "$FIRST_IMAGE_DIGEST_REF" ]; then
+              FIRST_IMAGE_DIGEST_REF="$DIGEST_REF"
+              FIRST_RESOLVED_SHA="$RESOLVED_BUILD_SHA"
+              FIRST_IMAGE_NAME="$IMAGE_NAME"
+              FIRST_STAGE_STACK="$STAGE_STACK"
+              FIRST_COMPOSE_FILE="$COMPOSE_FILE"
+              FIRST_SERVICE_NAME="$SERVICE_NAME"
+              FIRST_DEPLOY_CLASS="$DEPLOY_CLASS"
+              FIRST_WAVE="$WAVE"
+            fi
+            if [ "$ITEM_EMIT_DEPLOY" = "true" ]; then
+              ANY_EMIT_DEPLOY="true"
+            fi
+            if [ "${COSIGN_SIGNED:-false}" != "true" ]; then
+              ALL_COSIGN_SIGNED="false"
+            fi
+
+            REC_IMAGE_NAME="$IMAGE_NAME" \
+            REC_SERVICE_NAME="$SERVICE_NAME" \
+            REC_STAGE_STACK="$STAGE_STACK" \
+            REC_COMPOSE_FILE="$COMPOSE_FILE" \
+            REC_DIGEST_REF="$DIGEST_REF" \
+            REC_COMMIT_SHA="$RESOLVED_BUILD_SHA" \
+            REC_RELEASE_TAG="$RELEASE_TAG" \
+            REC_DEPLOY_CLASS="$DEPLOY_CLASS" \
+            REC_WAVE="$WAVE" \
+            REC_EMIT_DEPLOY="$ITEM_EMIT_DEPLOY" \
+            python3 - <<'PY' >> "$BUILT_IMAGES_JSONL"
+          import json, os
+          print(json.dumps({
+              "image_name": os.environ["REC_IMAGE_NAME"],
+              "service_name": os.environ["REC_SERVICE_NAME"],
+              "stage_stack": os.environ["REC_STAGE_STACK"],
+              "compose_file": os.environ["REC_COMPOSE_FILE"],
+              "image_digest": os.environ["REC_DIGEST_REF"],
+              "commit_sha": os.environ["REC_COMMIT_SHA"],
+              "release_tag": os.environ["REC_RELEASE_TAG"],
+              "deploy_class": os.environ["REC_DEPLOY_CLASS"],
+              "wave": os.environ["REC_WAVE"],
+              "emit_deploy": os.environ["REC_EMIT_DEPLOY"] == "true",
+          }, separators=(",", ":")))
+          PY
+          done < "$STAGE_IMAGES_PLAN"
+
+          IMAGES_JSON=$(python3 -c 'import json,sys; print(json.dumps([json.loads(line) for line in open(sys.argv[1]) if line.strip()], separators=(",", ":")))' "$BUILT_IMAGES_JSONL")
+
+          {
+            echo "image_digest_ref=$FIRST_IMAGE_DIGEST_REF"
+            echo "git_sha=$FIRST_RESOLVED_SHA"
+            echo "release_tag=$RELEASE_TAG"
+            echo "image_name=$FIRST_IMAGE_NAME"
+            echo "stage_stack=$FIRST_STAGE_STACK"
+            echo "compose_file=$FIRST_COMPOSE_FILE"
+            echo "service_name=$FIRST_SERVICE_NAME"
+            echo "deploy_class=$FIRST_DEPLOY_CLASS"
+            echo "wave=$FIRST_WAVE"
+            echo "emit_deploy=$ANY_EMIT_DEPLOY"
+            echo "sbom_file=sbom.cyclonedx.json"
+            echo "cosign_signed=$ALL_COSIGN_SIGNED"
+            echo "images_json=$IMAGES_JSON"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload CycloneDX SBOM artifact
+        if: steps.filter.outputs.build_needed == 'true'
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1  # v4.6.1
+        with:
+          name: sbom-${{ steps.meta_out.outputs.release_tag }}
+          path: |
+            sbom.cyclonedx.json
+            sbom-*.cyclonedx.json
+          retention-days: 90
+
+  emit-deploy:
+    needs: build
+    if: needs.build.outputs.build_needed == 'true' && needs.build.outputs.emit_deploy == 'true' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-rc.')
+    runs-on: [self-hosted, ci, ephemeral]
+    timeout-minutes: 10
+    outputs:
+      deploy_task_id: ${{ steps.emit.outputs.deploy_task_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Emit idempotent Paperclip DEPLOY task
+        id: emit
+        env:
+          PAPERCLIP_DEPLOY_EMISSION_ENABLED: ${{ vars.PAPERCLIP_DEPLOY_EMISSION_ENABLED || 'false' }}
+          PAPERCLIP_TOKEN: ${{ secrets.PAPERCLIP_BEARER_TOKEN }}
+          IMAGES_JSON: ${{ needs.build.outputs.images_json }}
+          IMAGE_DIGEST_REF: ${{ needs.build.outputs.image_digest_ref }}
+          IMAGE_NAME: ${{ needs.build.outputs.image_name }}
+          STAGE_STACK: ${{ needs.build.outputs.stage_stack }}
+          COMPOSE_FILE: ${{ needs.build.outputs.compose_file }}
+          SERVICE_NAME: ${{ needs.build.outputs.service_name }}
+          GIT_SHA: ${{ needs.build.outputs.git_sha }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          DEPLOY_CLASS: ${{ needs.build.outputs.deploy_class }}
+          WAVE: ${{ needs.build.outputs.wave }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${PAPERCLIP_DEPLOY_EMISSION_ENABLED:-false}" != "true" ]; then
+            echo "emit-deploy: gate off (${PAPERCLIP_DEPLOY_EMISSION_ENABLED:-false}); skipping."
+            echo "deploy_task_id=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${PAPERCLIP_TOKEN:-}" ]; then
+            echo "::error::PAPERCLIP_BEARER_TOKEN secret is required when PAPERCLIP_DEPLOY_EMISSION_ENABLED=true" >&2
+            exit 1
+          fi
+
+          if git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then
+            COMMIT_MSGS=$(git log --format=%B HEAD^1..HEAD^2 2>/dev/null || true)
+            HEAD_MSG=$(git log -1 --format=%B HEAD 2>/dev/null || true)
+          else
+            COMMIT_MSGS=$(git log -1 --format=%B HEAD 2>/dev/null || true)
+            HEAD_MSG="$COMMIT_MSGS"
+          fi
+          export COMMIT_MSGS HEAD_MSG
+
+          tmp_cfg=$(umask 077 && mktemp -d "${RUNNER_TEMP:-/tmp}/emit-deploy.XXXXXX")
+          trap 'rm -rf "$tmp_cfg"' EXIT
+
+          PAYLOADS_JSON="$tmp_cfg/payloads.json"
+          PAYLOADS_JSON="$PAYLOADS_JSON" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import uuid
+          from pathlib import Path
+
+          def extract_source_task(*msgs: str) -> str:
+              closes_re = re.compile(r"(?:Closes|Fixes)\s*:\s*(pc-task-[A-Za-z0-9_-]+)", re.IGNORECASE)
+              refs_re = re.compile(r"Refs\s*:\s*(pc-task-[A-Za-z0-9_-]+)", re.IGNORECASE)
+              raw_re = re.compile(r"(pc-task-[A-Za-z0-9_-]+)")
+              for pattern in (closes_re, refs_re, raw_re):
+                  for msg in msgs:
+                      match = pattern.search(msg or "")
+                      if match:
+                          return match.group(1)
+              return ""
+
+          def extract_chg_id(*msgs: str) -> str:
+              chg_re = re.compile(r"\b(CHG-[0-9]+)\b", re.IGNORECASE)
+              for msg in msgs:
+                  match = chg_re.search(msg or "")
+                  if match:
+                      return match.group(1).upper()
+              return ""
+
+          def normalize_deploy_class(raw: str) -> str:
+              val = (raw or "").strip().lower()
+              if val in ("stateless", "stateful", "trust_root", "infra"):
+                  return val
+              if val in ("", "class1", "class2", "class3", "class-1", "class-2", "class-3"):
+                  return "stateless"
+              raise ValueError(f"Unsupported deploy_class: {raw!r}")
+
+          def is_truthy(val: object) -> bool:
+              if isinstance(val, bool):
+                  return val
+              return str(val or "").strip().lower() in {"1", "true", "yes", "on"}
+
+          src_repo = os.environ["SOURCE_REPO"]
+          commit_msgs = os.environ.get("COMMIT_MSGS", "")
+          head_msg = os.environ.get("HEAD_MSG", "")
+          src_task = extract_source_task(commit_msgs, head_msg)
+          chg_id = extract_chg_id(commit_msgs, head_msg)
+
+          raw_images = (os.environ.get("IMAGES_JSON") or "").strip()
+          if raw_images:
+              all_entries = json.loads(raw_images)
+              entries = [e for e in all_entries if is_truthy(e.get("emit_deploy", True))]
+          else:
+              entries = [
+                  {
+                      "image_name": os.environ["IMAGE_NAME"],
+                      "service_name": os.environ.get("SERVICE_NAME") or os.environ["IMAGE_NAME"],
+                      "image_digest": os.environ["IMAGE_DIGEST_REF"],
+                      "commit_sha": os.environ["GIT_SHA"],
+                      "release_tag": os.environ["RELEASE_TAG"],
+                      "deploy_class": os.environ.get("DEPLOY_CLASS", "stateless"),
+                      "wave": os.environ.get("WAVE", "1"),
+                      "emit_deploy": True,
+                  }
+              ]
+
+          payloads: list[dict[str, object]] = []
+          for entry in entries:
+              svc = str(entry.get("service_name") or entry.get("image_name") or os.environ["IMAGE_NAME"]).strip()
+              commit_sha = str(entry.get("commit_sha") or os.environ["GIT_SHA"]).strip()
+              rel_tag = str(entry.get("release_tag") or os.environ["RELEASE_TAG"]).strip()
+              img_digest = str(entry.get("image_digest") or entry.get("image_digest_ref") or os.environ["IMAGE_DIGEST_REF"]).strip()
+              dclass = normalize_deploy_class(str(entry.get("deploy_class") or os.environ.get("DEPLOY_CLASS", "")))
+              raw_wave = entry.get("wave")
+              wave_int = int(raw_wave if raw_wave not in (None, "") else (os.environ.get("WAVE") or 1))
+              rid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"deploy/{src_repo}/{svc}/{commit_sha}"))
+              payloads.append(
+                  {
+                      "request_id": rid,
+                      "namespace": "platform",
+                      "source_repo_slug": src_repo,
+                      "service_name": svc,
+                      "commit_sha": commit_sha,
+                      "image_digest": img_digest,
+                      "deploy_class": dclass,
+                      "wave": wave_int,
+                      "autonomy_tier": "yellow",
+                      "chg_id": chg_id,
+                      "title": f"Deploy {svc} {rel_tag} ({commit_sha[:12]})",
+                      "description": (
+                          f"Automated PLAN-068 DEPLOY request for `{img_digest}` "
+                          f"from `{src_repo}@{commit_sha}`"
+                          + (f" (source task: {src_task})" if src_task else "")
+                          + (f" [{chg_id}]" if chg_id else "")
+                      ),
+                  }
+              )
+
+          out_path = os.environ.get("PAYLOADS_JSON", "").strip()
+          rendered = json.dumps(payloads)
+          if out_path:
+              Path(out_path).write_text(rendered, encoding="utf-8")
+          else:
+              print(rendered)
+          PY
+
+          pc_cfg="$tmp_cfg/pc.cfg"
+          umask 077
+          printf 'header = "Authorization: Bearer %s"\n' "$PAPERCLIP_TOKEN" > "$pc_cfg"
+
+          idx=0
+          deploy_ids=""
+          while IFS= read -r req_b64; do
+            [ -n "$req_b64" ] || continue
+            req_file="$tmp_cfg/req_${idx}.json"
+            resp_file="$tmp_cfg/resp_${idx}.json"
+            printf '%s' "$req_b64" | base64 -d > "$req_file"
+            http_code=$(curl -sS -m 30 -o "$resp_file" -w '%{http_code}' -X POST \
+              --config "$pc_cfg" -H "Content-Type: application/json" -d @"$req_file" \
+              "https://paperclip.int.aiops-flow.io/api/v1/deploy/requests" || echo "000")
+            if [ "$http_code" != "200" ] && [ "$http_code" != "201" ] && [ "$http_code" != "409" ]; then
+              echo "::error::Paperclip DEPLOY emission failed with HTTP $http_code" >&2
+              cat "$resp_file" >&2 || true
+              exit 1
+            fi
+            py_cmd='import json,sys; d=json.load(open(sys.argv[1])); v=(d.get("issue") or {}).get("task_id") or (d.get("deploy_request") or {}).get("task_id") or d.get("task_id") or d.get("id"); print("" if v is None else str(v).strip())'
+            if [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; then
+              if ! deploy_id=$(python3 -c "$py_cmd" "$resp_file") || [ -z "$deploy_id" ]; then
+                echo "::error::Paperclip DEPLOY response HTTP $http_code missing valid task_id/id JSON" >&2
+                cat "$resp_file" >&2 || true
+                exit 1
+              fi
+            else
+              deploy_id=$(python3 -c "$py_cmd" "$resp_file" 2>/dev/null || true)
+            fi
+            echo "emit-deploy: HTTP $http_code deploy_task_id=${deploy_id:-idempotent}"
+            if [ -n "$deploy_id" ]; then
+              if [ -n "$deploy_ids" ]; then
+                deploy_ids="${deploy_ids},${deploy_id}"
+              else
+                deploy_ids="$deploy_id"
+              fi
+            fi
+            idx=$((idx + 1))
+          done < <(python3 -c 'import base64,json,sys; [print(base64.b64encode(json.dumps(p).encode()).decode()) for p in json.load(open(sys.argv[1]))]' "$PAYLOADS_JSON")
+
+          echo "deploy_task_id=$deploy_ids" >> "$GITHUB_OUTPUT"

@@ -124,7 +124,7 @@ changed=$({
   non_deleted_changed_files | grep -E "$protected_tooling" || true
 } | sort -u)
 if [[ -n $changed ]]; then
-  echo "POLICY WARNING: CI / tooling / quality configuration changed — requires human review:"
+  echo "POLICY WARNING: CI / tooling / quality configuration changed — requires Paperclip governance review:"
   sed 's/^/  /' <<<"$changed"
   if [[ -d $root/.ci-out ]]; then
     sed 's/^/config changed: /' <<<"$changed" >>"$root/.ci-out/policy-warnings.txt"
@@ -137,9 +137,9 @@ is_stage_ops=0
 if git remote -v 2>/dev/null | grep -Eq '([/:])platform-stage-ops(\.git)?([[:space:]]|$)'; then
   is_stage_ops=1
 fi
-canon_wf_re='^(\.(github|gitea)/workflows/(verify|auto-merge|bot-signoff|branch-promotion|nightly-audit)\.yml|\.github/workflows/(audit-trail|quick-gates)\.yml)$'
+canon_wf_re='^(\.(github|gitea)/workflows/(verify|auto-merge|bot-signoff|branch-promotion|nightly-audit)\.yml|\.gitea/workflows/build-stage-image\.yml|\.github/workflows/(audit-trail|quick-gates)\.yml)$'
 if [[ $is_stage_ops -eq 1 ]]; then
-  canon_wf_re='^(\.(github|gitea)/workflows/(verify|auto-merge|bot-signoff|branch-promotion|nightly-audit|deploy-stage)\.yml|\.github/workflows/(audit-trail|quick-gates)\.yml)$'
+  canon_wf_re='^(\.(github|gitea)/workflows/(verify|auto-merge|bot-signoff|branch-promotion|nightly-audit)\.yml|\.gitea/workflows/(deploy-stage|build-stage-image)\.yml|\.github/workflows/(audit-trail|quick-gates)\.yml)$'
 fi
 added_wfs=$({
   git diff --diff-filter=AMR --name-only "$base" -- .github/workflows .gitea/workflows 2>/dev/null || true
