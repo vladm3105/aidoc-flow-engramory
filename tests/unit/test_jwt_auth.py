@@ -6,6 +6,7 @@ Adheres strictly to the platform Offline Mock Invariant (DOC-ONB-SSO-01 §8).
 from __future__ import annotations
 
 import base64
+import json
 import time
 from typing import Any
 from unittest.mock import patch
@@ -28,7 +29,7 @@ from engramory.access.jwt_auth import (
 @pytest.fixture(scope="module")
 def rsa_keypair() -> tuple[rsa.RSAPrivateKey, bytes]:
     """Generate ephemeral RSA private key and public key PEM in memory."""
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     public_pem = private_key.public_key().public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -39,7 +40,7 @@ def rsa_keypair() -> tuple[rsa.RSAPrivateKey, bytes]:
 @pytest.fixture(scope="module")
 def untrusted_rsa_keypair() -> tuple[rsa.RSAPrivateKey, bytes]:
     """Generate a separate RSA keypair simulating an attacker or untrusted IdP."""
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
     public_pem = private_key.public_key().public_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -371,17 +372,27 @@ def test_wave_p3_token_claims_immutability_actor_and_jwt_rejections(
 
     with patch.object(validator._jwks_client, "fetch_data", return_value=jwks_data):
         # 2. Unsigned 'none' algorithm token rejected
-        unsigned_token = jwt.encode(
-            {
-                "sub": "agent-none",
-                "iss": "https://auth-stage.aiops-flow.io/application/o/engramory/",
-                "aud": "engramory",
-                "iat": int(time.time()),
-                "exp": int(time.time()) + 600,
-            },
-            key=None,
-            algorithm="none",
+        none_hdr = (
+            base64.urlsafe_b64encode(json.dumps({"alg": "none", "typ": "JWT"}).encode())
+            .rstrip(b"=")
+            .decode()
         )
+        none_pay = (
+            base64.urlsafe_b64encode(
+                json.dumps(
+                    {
+                        "sub": "agent-none",
+                        "iss": "https://auth-stage.aiops-flow.io/application/o/engramory/",
+                        "aud": "engramory",
+                        "iat": int(time.time()),
+                        "exp": int(time.time()) + 600,
+                    }
+                ).encode()
+            )
+            .rstrip(b"=")
+            .decode()
+        )
+        unsigned_token = f"{none_hdr}.{none_pay}."
         with pytest.raises(AuthenticationError):
             validator.validate_token(unsigned_token)
 

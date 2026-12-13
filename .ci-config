@@ -110,7 +110,7 @@ IMPACT_IGNORE=
 
 # Workflows that provide REQUIRED status checks: trigger-level path filters are rejected
 # (anti-deadlock invariant, `workflows` check).
-REQUIRED_WORKFLOWS=.gitea/workflows/verify.yml
+REQUIRED_WORKFLOWS=".gitea/workflows/branch-promotion.yml .gitea/workflows/verify.yml"
 
 # Pathspecs excluded from universal lint checks and from policy (space-separated).
 LINT_EXCLUDE=.agents/** .unified-test-suite/**
@@ -187,3 +187,5 @@ CHECK_STALE_H=2
 # REVIEW_ALLOW_UNREDACTED (default 0): 1 = `task review` may prompt the reviewer
 #   with the raw diff when secret redaction is unavailable; the bypass is recorded
 #   in review state (`unredacted: true`) and surfaced by `review --verify`.
+RELEASE_CHANGELOG_MODE=tags
+RELEASE_CUTOFF_OWNER=verify
