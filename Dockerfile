@@ -22,10 +22,13 @@ FROM python:3.12-slim-bookworm
 ARG USER_ID=1004
 ARG GROUP_ID=1004
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
+    apt-get install -y --no-install-recommends \
     ffmpeg \
     git \
     && rm -rf /var/lib/apt/lists/* && \
+    PIP_ROOT_USER_ACTION=ignore /usr/local/bin/python3 -m pip uninstall -y pip wheel && \
+    rm -rf /root/.cache/pip /usr/local/lib/python3.12/ensurepip && \
     groupadd -g ${GROUP_ID} engramory && \
     useradd -u ${USER_ID} -g engramory -m -s /bin/bash engramory
 
@@ -37,6 +40,9 @@ COPY --from=builder /build/src /app/src
 RUN chown -R engramory:engramory /app
 
 USER engramory
+
+RUN /app/.venv/bin/python -c "import engramory" && \
+    /app/.venv/bin/engramory --help >/dev/null
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
