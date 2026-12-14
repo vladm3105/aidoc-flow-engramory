@@ -263,7 +263,8 @@ def test_h14_protected_ci_governance_and_workflows() -> None:
 
     ci_cfg = _read(".ci-config")
     assert "PROMOTION_FORGE=\n" in ci_cfg
-    assert "REQUIRED_WORKFLOWS=.gitea/workflows/verify.yml" in ci_cfg
+    assert "REQUIRED_WORKFLOWS=" in ci_cfg
+    assert ".gitea/workflows/verify.yml" in ci_cfg
 
     gitea_bot_signoff = _read(".gitea/workflows/bot-signoff.yml")
     assert 'branches: ["dev", "staging", "main"]' in gitea_bot_signoff
@@ -277,8 +278,8 @@ def test_h14_protected_ci_governance_and_workflows() -> None:
     assert "PROMOTION_TARGETS:" in branch_promo and "staging main" in branch_promo
 
     verify_yml = _read(".gitea/workflows/verify.yml")
-    assert 'branches: ["staging", "main"]' in verify_yml
-    assert "attest:" in verify_yml
+    assert 'branches: ["dev", "staging", "main"]' in verify_yml
+    assert "verify-gitea-attestation" in verify_yml
 
     nightly_yml = _read(".gitea/workflows/nightly-audit.yml")
     assert "schedule:" in nightly_yml

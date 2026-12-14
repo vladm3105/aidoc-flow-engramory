@@ -1,0 +1,28 @@
+[
+  {
+    "image_name": "aidoc-engramory-mcp",
+    "dockerfile": "Dockerfile",
+    "context": ".",
+    "target": "",
+    "stage_stack": "platform-engramory",
+    "compose_file": "compose.yaml",
+    "service_name": "aidoc-engramory-mcp",
+    "use_pypi_secret": false,
+    "deploy_class": "stateless",
+    "wave": 1,
+    "emit_deploy": true
+  },
+  {
+    "image_name": "aidoc-engramory-worker",
+    "dockerfile": "Dockerfile",
+    "context": ".",
+    "target": "",
+    "stage_stack": "platform-engramory",
+    "compose_file": "compose.yaml",
+    "service_name": "aidoc-engramory-worker",
+    "use_pypi_secret": false,
+    "deploy_class": "stateless",
+    "wave": 1,
+    "emit_deploy": true
+  }
+]

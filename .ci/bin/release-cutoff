@@ -1,0 +1,468 @@
+#!/usr/bin/env bash
+# aidoc-hybrid-ci — deterministic, idempotent release-cutoff tagger & pre-merge bump guard.
+# Usage:
+#   release-cutoff [--check-unbumped]
+#
+# Env inputs:
+#   GITHUB_REF / GITHUB_SHA / GITHUB_REPOSITORY / GITHUB_SERVER_URL / GITHUB_OUTPUT
+#   RELEASE_CUTOFF_TOKEN (optional write PAT) / GITHUB_TOKEN (fallback actions token)
+#   RELEASE_CUTOFF_FORCE_OWNER (e.g. "deploy-stage" from deploy-stage.yml)
+#   CUTOFF_PLAT_ID / CUTOFF_TASK_ID / CUTOFF_FOLDED_TASK_IDS / CUTOFF_PR_NUMBER (optional metadata)
+set -euo pipefail
+
+command -v python3 >/dev/null 2>&1 || {
+  echo "::error::release-cutoff: python3 binary is required" >&2
+  exit 127
+}
+
+exec python3 - "$@" <<'PY'
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+TASK_RE = re.compile(r"\b(?:pc-task-[A-Za-z0-9_-]+|PLAT-[0-9]{3,5})\b")
+CI_KV_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
+
+
+def _git_env(token: str) -> dict[str, str]:
+    """Return environment injecting HTTP Basic auth via GIT_CONFIG_COUNT (never argv)."""
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if token:
+        raw = f"x-access-token:{token}".encode("utf-8")
+        b64 = base64.b64encode(raw).decode("ascii")
+        count = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+        env["GIT_CONFIG_COUNT"] = str(count + 1)
+        env[f"GIT_CONFIG_KEY_{count}"] = "http.extraheader"
+        env[f"GIT_CONFIG_VALUE_{count}"] = f"Authorization: Basic {b64}"
+    return env
+
+
+def _run_git(args: list[str], *, env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _read_ci_config(key: str, default: str = "") -> str:
+    cfg = Path(".ci-config")
+    if not cfg.is_file():
+        return default
+    for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = CI_KV_RE.match(line)
+        if not m or m.group(1) != key:
+            continue
+        val = m.group(2).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        return val
+    return default
+
+
+def _resolve_base_version() -> str:
+    """Resolve base X.Y.Z from pyproject.toml [project].version first, else root VERSION."""
+    py_file = Path("pyproject.toml")
+    if py_file.is_file():
+        data = tomllib.loads(py_file.read_text(encoding="utf-8"))
+        proj = data.get("project")
+        if isinstance(proj, dict) and isinstance(proj.get("version"), str):
+            ver = proj["version"]
+            if not SEMVER_RE.fullmatch(ver):
+                raise ValueError(f"Invalid pyproject.toml [project].version {ver!r} (expected X.Y.Z)")
+            return ver
+    ver_file = Path("VERSION")
+    if ver_file.is_file():
+        ver = ver_file.read_text(encoding="utf-8").strip()
+        if not SEMVER_RE.fullmatch(ver):
+            raise ValueError(f"Invalid VERSION {ver!r} (expected X.Y.Z)")
+        return ver
+    raise ValueError("Missing version authority (neither pyproject.toml [project].version nor VERSION found)")
+
+
+def _list_remote_v_tags(*, env: dict[str, str]) -> dict[str, str]:
+    """Return {tag_name: commit_sha} resolving annotated tag ^{} dereferences cleanly."""
+    res = _run_git(["ls-remote", "--tags", "origin", "refs/tags/v*"], env=env, check=True)
+    tags: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sha, ref = parts[0], parts[1]
+        if not ref.startswith("refs/tags/"):
+            continue
+        is_peeled = ref.endswith("^{}")
+        name = ref[len("refs/tags/") : -3] if is_peeled else ref[len("refs/tags/") :]
+        if is_peeled or name not in tags:
+            tags[name] = sha
+    return tags
+
+
+def _write_outputs(outputs: dict[str, str]) -> None:
+    out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if not out_path:
+        return
+    with open(out_path, "a", encoding="utf-8") as fh:
+        for k, v in outputs.items():
+            fh.write(f"{k}={v}\n")
+
+
+def _api_request(
+    method: str,
+    url: str,
+    *,
+    token: str,
+    payload: dict[str, object] | None = None,
+) -> tuple[int, dict[str, object] | None]:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"token {token}"
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            return resp.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace").strip()
+        try:
+            body = json.loads(raw) if raw else None
+        except Exception:
+            body = {"raw": raw}
+        return err.code, body
+
+
+def _build_release_notes(sha: str, tag_name: str, *, env: dict[str, str]) -> str:
+    prev_res = _run_git(
+        ["describe", "--tags", "--abbrev=0", "--match", "v*", f"{sha}^"],
+        env=env,
+        check=False,
+    )
+    prev_tag = prev_res.stdout.strip() if prev_res.returncode == 0 else ""
+    if prev_tag:
+        log_res = _run_git(["log", "--oneline", f"{prev_tag}..{sha}"], env=env, check=False)
+        range_label = f"{prev_tag}..{sha[:12]}"
+    else:
+        log_res = _run_git(["log", "-n", "50", "--oneline", sha], env=env, check=False)
+        range_label = f"initial..{sha[:12]}"
+    commits_text = log_res.stdout.strip() or "(no commits in range)"
+    refs = sorted(set(TASK_RE.findall(commits_text)))
+    lines = [
+        f"Automated release cutoff `{tag_name}` at `{sha}` (`{range_label}`).",
+        "",
+    ]
+    meta_parts: list[str] = []
+    for label, env_key in (
+        ("PLAT", "CUTOFF_PLAT_ID"),
+        ("Task", "CUTOFF_TASK_ID"),
+        ("Folded Tasks", "CUTOFF_FOLDED_TASK_IDS"),
+        ("PR", "CUTOFF_PR_NUMBER"),
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            meta_parts.append(f"- **{label}:** `{val}`")
+    if refs:
+        meta_parts.append(f"- **Commit Refs:** {', '.join(f'`{r}`' for r in refs)}")
+    if meta_parts:
+        lines.extend(meta_parts)
+        lines.append("")
+    lines.append("### Commits")
+    lines.append("```text")
+    lines.extend(commits_text.splitlines()[:50])
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+def _ensure_gitea_release(
+    *,
+    server: str,
+    repo: str,
+    token: str,
+    tag_name: str,
+    prerelease: bool,
+    notes: str,
+) -> None:
+    if not server or not repo or not token:
+        print(f"release-cutoff: skipping Gitea Release API (server/repo/token unset for {tag_name})")
+        return
+    base_url = f"{server.rstrip('/')}/api/v1/repos/{repo}"
+    code, _ = _api_request("GET", f"{base_url}/releases/tags/{tag_name}", token=token)
+    if code == 200:
+        print(f"release-cutoff: Gitea release already exists for {tag_name}")
+        return
+    if code != 404:
+        raise RuntimeError(f"Gitea GET /releases/tags/{tag_name} returned unexpected HTTP {code}")
+    create_code, body = _api_request(
+        "POST",
+        f"{base_url}/releases",
+        token=token,
+        payload={
+            "tag_name": tag_name,
+            "name": tag_name,
+            "body": notes,
+            "draft": False,
+            "prerelease": prerelease,
+        },
+    )
+    if create_code in (200, 201):
+        print(f"release-cutoff: created Gitea {'prerelease' if prerelease else 'release'} {tag_name}")
+        return
+    if create_code == 409:
+        print(f"release-cutoff: Gitea release {tag_name} already exists (HTTP 409 idempotent)")
+        return
+    raise RuntimeError(f"Gitea POST /releases for {tag_name} failed with HTTP {create_code}: {body}")
+
+
+def _check_unbumped(*, env: dict[str, str]) -> int:
+    """Fail if v<base> already exists on origin/main and HEAD tree differs from that released tag."""
+    base_ver = _resolve_base_version()
+    fetch_res = _run_git(["fetch", "--quiet", "origin", "refs/heads/main:refs/remotes/origin/main"], env=env, check=False)
+    if fetch_res.returncode != 0:
+        print("release-cutoff --check-unbumped: origin/main absent; skipping bump guard")
+        return 0
+    tags = _list_remote_v_tags(env=env)
+    rel_tag = f"v{base_ver}"
+    if rel_tag not in tags:
+        print(f"release-cutoff --check-unbumped: OK ({rel_tag} not yet minted)")
+        return 0
+    tag_sha = tags[rel_tag]
+    _run_git(["fetch", "--quiet", "origin", tag_sha], env=env, check=False)
+    anc = _run_git(["merge-base", "--is-ancestor", tag_sha, "refs/remotes/origin/main"], env=env, check=False)
+    if anc.returncode != 0:
+        print(f"release-cutoff --check-unbumped: {rel_tag} ({tag_sha[:12]}) is not on origin/main; OK")
+        return 0
+    head_sha = (os.environ.get("GITHUB_SHA") or "").strip() or _run_git(["rev-parse", "HEAD"], env=env).stdout.strip()
+    tag_tree = _run_git(["rev-parse", f"{tag_sha}^{{tree}}"], env=env, check=False).stdout.strip()
+    head_tree = _run_git(["rev-parse", f"{head_sha}^{{tree}}"], env=env, check=False).stdout.strip()
+    if tag_tree and head_tree and tag_tree == head_tree:
+        print(f"release-cutoff --check-unbumped: tree matches existing {rel_tag} ({tag_sha[:12]}); OK")
+        return 0
+    print(
+        f"::error::Release tag {rel_tag} already exists on origin/main ({tag_sha[:12]}); "
+        f"bump pyproject.toml / VERSION beyond {base_ver} before promoting",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    raw_cutoff_token = (os.environ.get("RELEASE_CUTOFF_TOKEN") or "").strip()
+    raw_github_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    allow_gh_fallback = (os.environ.get("ALLOW_GITHUB_TOKEN_CUTOFF") or "").strip() == "1"
+    token = raw_cutoff_token or raw_github_token
+    env = _git_env(token)
+
+    if "--check-unbumped" in argv:
+        return _check_unbumped(env=env)
+
+    ref = (os.environ.get("GITHUB_REF") or "").strip()
+    if ref not in ("refs/heads/staging", "refs/heads/main"):
+        print(f"release-cutoff: skipping non-cutoff ref {ref!r}")
+        _write_outputs({"skipped": "true", "rc_num": "", "tag_name": "", "base_version": ""})
+        return 0
+
+    base_ver = _resolve_base_version()
+    force_owner = (os.environ.get("RELEASE_CUTOFF_FORCE_OWNER") or "").strip()
+    cfg_owner = _read_ci_config("RELEASE_CUTOFF_OWNER", "verify")
+    if ref == "refs/heads/staging" and force_owner != "deploy-stage":
+        if cfg_owner == "deploy-stage" or Path(".gitea/workflows/deploy-stage.yml").is_file():
+            print("release-cutoff: staging cutoff owned by deploy-stage.yml; skipping verify cutoff")
+            _write_outputs({"skipped": "true", "rc_num": "", "tag_name": "", "base_version": base_ver})
+            return 0
+
+    if not raw_cutoff_token and not allow_gh_fallback:
+        print(
+            "::error::release-cutoff: RELEASE_CUTOFF_TOKEN secret is required on staging/main "
+            "(GITHUB_TOKEN fallback suppresses cascading v*-rc.* / v* workflows; "
+            "set ALLOW_GITHUB_TOKEN_CUTOFF=1 only for isolated offline tests)",
+            file=sys.stderr,
+        )
+        return 1
+
+    sha = (os.environ.get("GITHUB_SHA") or "").strip() or _run_git(["rev-parse", "HEAD"], env=env).stdout.strip()
+    server = (os.environ.get("GITHUB_SERVER_URL") or os.environ.get("GITEA_SERVER_URL") or "").strip()
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+
+    if ref == "refs/heads/staging":
+        _run_git(["fetch", "--quiet", "origin", "refs/heads/staging:refs/remotes/origin/staging"], env=env, check=True)
+        tip_res = _run_git(["rev-parse", "refs/remotes/origin/staging"], env=env, check=False)
+        staging_tip = tip_res.stdout.strip()
+        if staging_tip and sha != staging_tip:
+            print(f"release-cutoff: commit {sha[:12]} is superseded by origin/staging {staging_tip[:12]}; skipping")
+            _write_outputs({"skipped": "true", "rc_num": "", "tag_name": "", "base_version": base_ver})
+            return 0
+
+        rc_re = re.compile(rf"^v{re.escape(base_ver)}-rc\.([0-9]+)$")
+        chosen_tag = ""
+        chosen_rc = ""
+        for _attempt in range(1, 6):
+            tags = _list_remote_v_tags(env=env)
+            final_tag = f"v{base_ver}"
+            if tags.get(final_tag) == sha:
+                print(f"release-cutoff: {sha[:12]} already carries final release tag {final_tag}; skipping RC tag")
+                _write_outputs({"skipped": "true", "rc_num": "", "tag_name": final_tag, "base_version": base_ver})
+                return 0
+            existing_on_sha: list[tuple[int, str]] = []
+            max_rc = 0
+            for tname, tsha in tags.items():
+                m = rc_re.fullmatch(tname)
+                if not m:
+                    continue
+                n = int(m.group(1), 10)
+                if n > max_rc:
+                    max_rc = n
+                if tsha == sha:
+                    existing_on_sha.append((n, tname))
+            if existing_on_sha:
+                existing_on_sha.sort()
+                n, chosen_tag = existing_on_sha[-1]
+                chosen_rc = str(n)
+                notes = _build_release_notes(sha, chosen_tag, env=env)
+                _ensure_gitea_release(
+                    server=server,
+                    repo=repo,
+                    token=token,
+                    tag_name=chosen_tag,
+                    prerelease=True,
+                    notes=notes,
+                )
+                print(f"release-cutoff: reusing existing staging tag {chosen_tag} on {sha[:12]}")
+                break
+
+            next_rc = max_rc + 1
+            cand_tag = f"v{base_ver}-rc.{next_rc}"
+            notes = _build_release_notes(sha, cand_tag, env=env)
+            _run_git(
+                [
+                    "-c",
+                    "user.name=gitea-actions",
+                    "-c",
+                    "user.email=actions@aiops-flow.io",
+                    "tag",
+                    "-a",
+                    cand_tag,
+                    "-m",
+                    notes,
+                    sha,
+                ],
+                env=env,
+                check=True,
+            )
+            push_res = _run_git(["push", "origin", f"refs/tags/{cand_tag}"], env=env, check=False)
+            if push_res.returncode == 0:
+                _ensure_gitea_release(
+                    server=server,
+                    repo=repo,
+                    token=token,
+                    tag_name=cand_tag,
+                    prerelease=True,
+                    notes=notes,
+                )
+                chosen_tag = cand_tag
+                chosen_rc = str(next_rc)
+                print(f"release-cutoff: minted staging tag {chosen_tag} on {sha[:12]}")
+                break
+            _run_git(["tag", "-d", cand_tag], env=env, check=False)
+            print(f"::warning::release-cutoff: collision pushing {cand_tag}; retrying ({push_res.stderr.strip()})")
+        if not chosen_tag:
+            raise RuntimeError("release-cutoff: failed to mint staging RC tag after 5 attempts")
+        _write_outputs(
+            {
+                "skipped": "false",
+                "rc_num": chosen_rc,
+                "tag_name": chosen_tag,
+                "base_version": base_ver,
+            }
+        )
+        return 0
+
+    # ref == refs/heads/main
+    _run_git(["fetch", "--quiet", "origin", "refs/heads/main:refs/remotes/origin/main"], env=env, check=True)
+    anc_res = _run_git(["merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], env=env, check=False)
+    if anc_res.returncode != 0:
+        print(f"::error::release-cutoff: commit {sha} is not an ancestor of origin/main", file=sys.stderr)
+        return 1
+
+    rel_tag = f"v{base_ver}"
+    tags = _list_remote_v_tags(env=env)
+    notes = _build_release_notes(sha, rel_tag, env=env)
+    if rel_tag in tags:
+        if tags[rel_tag] != sha:
+            print(
+                f"::error::release-cutoff: {rel_tag} already exists on {tags[rel_tag][:12]} (expected {sha[:12]}); "
+                f"bump version before merging to main",
+                file=sys.stderr,
+            )
+            return 1
+        _ensure_gitea_release(
+            server=server,
+            repo=repo,
+            token=token,
+            tag_name=rel_tag,
+            prerelease=False,
+            notes=notes,
+        )
+        print(f"release-cutoff: reusing existing main release tag {rel_tag} on {sha[:12]}")
+    else:
+        _run_git(
+            [
+                "-c",
+                "user.name=gitea-actions",
+                "-c",
+                "user.email=actions@aiops-flow.io",
+                "tag",
+                "-a",
+                rel_tag,
+                "-m",
+                notes,
+                sha,
+            ],
+            env=env,
+            check=True,
+        )
+        push_res = _run_git(["push", "origin", f"refs/tags/{rel_tag}"], env=env, check=False)
+        if push_res.returncode != 0:
+            remote_tags = _list_remote_v_tags(env=env)
+            if remote_tags.get(rel_tag) != sha:
+                print(
+                    f"::error::release-cutoff: failed to push {rel_tag} ({push_res.stderr.strip()})",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"release-cutoff: concurrent run already pushed {rel_tag} on {sha[:12]}; reusing")
+        _ensure_gitea_release(
+            server=server,
+            repo=repo,
+            token=token,
+            tag_name=rel_tag,
+            prerelease=False,
+            notes=notes,
+        )
+        print(f"release-cutoff: minted main release tag {rel_tag} on {sha[:12]}")
+
+    _write_outputs({"skipped": "false", "rc_num": "", "tag_name": rel_tag, "base_version": base_ver})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+PY
