@@ -441,7 +441,25 @@ jobs:
               echo "::error::osv-scanner failed with exit code $osv_rc" >&2
               exit "$osv_rc"
             fi
-            trivy sbom --exit-code 1 --severity CRITICAL,HIGH --ignore-unfixed "$sbom_path"
+            if [ "${TRIVY_DB_READY:-false}" != "true" ]; then
+              trivy_db_ok="false"
+              for trivy_db_repo in \
+                "ghcr.io/aquasecurity/trivy-db:2" \
+                "public.ecr.aws/aquasecurity/trivy-db:2" \
+                "mirror.gcr.io/aquasec/trivy-db:2"; do
+                if trivy image --download-db-only --db-repository "$trivy_db_repo"; then
+                  trivy_db_ok="true"
+                  break
+                fi
+                echo "::warning::trivy DB download failed from ${trivy_db_repo}" >&2
+              done
+              if [ "$trivy_db_ok" != "true" ]; then
+                echo "::error::Failed to download Trivy vulnerability DB from all configured mirrors" >&2
+                exit 1
+              fi
+              TRIVY_DB_READY="true"
+            fi
+            trivy sbom --exit-code 1 --skip-db-update --severity CRITICAL,HIGH --ignore-unfixed "$sbom_path"
           }
 
           validate_digest_ref() {
