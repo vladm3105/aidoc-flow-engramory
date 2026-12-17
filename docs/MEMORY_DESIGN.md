@@ -1,3 +1,18 @@
+---
+id: doc-engramory-memory-design
+title: "Layered Agent Memory — Design"
+kind: architecture
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "src/engramory/core/memory.py"
+  - "src/engramory/core/memory_cache.py"
+  - "src/engramory/workers/distillation.py"
+last_verified: 2026-12-16
+---
+
 # Layered Agent Memory — Design
 
 *June 22, 2026 · Designing short-term + long-term + per-agent distilled memory on top of AI Knowledge RAC*
@@ -233,3 +248,13 @@ The model never sees more than a focused working set, yet behaves as if it carri
 Pilot the experiential layer cheaply before committing: stand up **LangMem as a memory service behind your existing MCP**, wire L1 (project scope) + L2 (semantic/episodic/procedural) + the Memory Manager for L3 distillation, and keep RAC as L0. Run it on one real project for a week and inspect what the reflection pass distills. If the distilled lessons are good, scale it; if integration friction with RAC dominates, (historical option — superseded by ADR-01/ADR-05: the canonical store is Postgres) fold the L1/L2 tables into your own Neo4j+pgvector and port only the consolidation logic — by then you'll know exactly what you need.
 
 **Verdict: yes, it's possible — and you're already most of the way there.** You have L0 and the infrastructure. What's missing is the experiential memory engine (L1–L2) and the distillation loop (L3), and those are the parts worth adopting rather than building from scratch.
+
+---
+
+## Current Runtime Implementation Addendum (`ADR-12` / `PLAN-027`)
+
+The production Engramory runtime implements the four-layer model with PostgreSQL 18 as canonical store ([ADR-01](sdd/05_ADR/ADR-01_postgres_spine.yaml)) plus a 3-tier fail-open Valkey cache and 24x7 hardening architecture ([ADR-12](sdd/05_ADR/ADR-12_valkey_cache_and_24x7_hardening.yaml)):
+
+- **Tiered Fail-Open Valkey Cache (`ValkeyCacheAdapter` / `CachePort`):** Tier-1 L1 working-memory buffer (`eng:l1:{h}`, `eng:l1:sess:{h}`) eliminates the post-`memory_add` read-after-write blind spot (with PG `episodes` fallback on cold cache); Tier-2 caches float32[1536] query embeddings (`eng:emb:{h}`); Tier-3 caches nonce-epoch-keyed L2/L0 search results (`eng:l2s:{h}`, `eng:l0k:{h}`) and L3 profiles (`eng:prof:{h}`).
+- **Infiro Distillation & Agent Control Tools:** Reflection honors `ENGRAMORY_DISTILLER_MODEL` (via Infiro / LiteLLM) and supports `memory_recent_episodes` (immediate L1 reads), `memory_supersede` (atomic supersession), and self-scoped `memory_distill`.
+- **Telemetry & Retention (`0014` / `0015`):** `RetrievalTelemetryBatcher` writes retrieval counts into sidecar table `memory_usage_stats` (Migration `0014`) instead of running synchronous `UPDATE memories` on reads, while Migration `0015` (`fk_memories_supersedes ON DELETE SET NULL`) enables FK-safe retention pruning. See [`docs/runbooks/valkey_cache_and_24x7_ops.md`](runbooks/valkey_cache_and_24x7_ops.md) for operations and rollback procedures.

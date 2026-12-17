@@ -1,7 +1,7 @@
 <!-- plan-gate: v2 -->
 # PLAN-027: Engramory Memory Type Integration, Near-Real-Time Valkey Cache & 24x7 Production Readiness
 
-- **Status:** ready
+- **Status:** completed (closed out 2026-12-16 via `pc-task-1647`)
 - **Author:** Antigravity Agent + Operator
 - **Date:** 2026-12-06
 - **Baseline:** Aligned with `platform-engramory` Gitea-primary promotion (`c79d79a`, `pc-task-1436`) and `platform-stage-ops` `PLAT-147` (`1a512ab`)
@@ -9,16 +9,19 @@
 - **Planned Chained Authorizing CHGs:**
   - `TASK-1`: `docs/sdd/09_CHG/CHG-014_memory-type-integration-distillation-and-ranking.yaml` (`SDD2C`, `yellow`)
   - `TASK-2`: `docs/sdd/09_CHG/CHG-015_valkey-near-realtime-memory-cache-and-l1-buffer.yaml` (`SDD2C`, `red` — `.aidoc/stack-policy.yaml` `redis>=5.2.0` allowlist)
-  - `TASK-3`: `docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml` (`SDD2C`, `yellow`)
-  - `TASK-4`: `docs/sdd/09_CHG/CHG-017_24x7-sse-retention-rate-limits-and-otlp.yaml` (`SDD2C`, `yellow`)
+  - `TASK-3`: `docs/sdd/09_CHG/CHG-016_l2-graphrag-worker-concurrency-and-async-telemetry.yaml` (`SDD2C`, `red` escalated from `yellow`, human consent)
+  - `TASK-4`: `docs/sdd/09_CHG/CHG-017_24x7-sse-retention-rate-limits-and-otlp.yaml` (`SDD2C`, `red` escalated from `yellow`, human consent)
   - `TASK-5`: `platform-stage-ops` (`DIR2C`, `red` — `stage-valkey-cache` ACL, OpenBao runtime secrets, compose & digest-pinned OCI cutover)
-- **Planned Paperclip Tasks (`--env stage`):**
-  - Umbrella: `pc-task-1450` (`platform-engramory`, `yellow`, `SDD2C`, `ReadyForDev`)
-  - `TASK-1` (`CHG-014`): `pc-task-1451` (`platform-engramory`, `yellow`, `SDD2C`)
-  - `TASK-2` (`CHG-015`): `pc-task-1452` (`platform-engramory`, `red`, `SDD2C`, depends on `pc-task-1451`)
-  - `TASK-3` (`CHG-016`): `pc-task-1453` (`platform-engramory`, `yellow`, `SDD2C`, depends on `pc-task-1451`, `pc-task-1452`)
-  - `TASK-4` (`CHG-017`): `pc-task-1454` (`platform-engramory`, `yellow`, `SDD2C`, depends on `pc-task-1452`, `pc-task-1453`)
-  - `TASK-5` (`DIR2C`): `pc-task-1455` (`platform-stage-ops`, `red`, `DIR2C`, depends on `pc-task-1451`..`pc-task-1454`)
+- **Resolved Paperclip Tasks (`--env stage`) & Merged Commits:**
+  - Umbrella: `pc-task-1450` (`platform-engramory`, `yellow`, `SDD2C`, `Resolved`)
+  - Phase 0 (`SPEC-01..04` baseline): `pc-task-1488` (`platform-engramory`, `yellow`, human consent, `Resolved`, PR `#11` `7ef888e`)
+  - `TASK-1` (`CHG-014`): `pc-task-1451` (`platform-engramory`, `yellow`, human consent, `Resolved`, PR `#12` `872319e`)
+  - `TASK-2A` (`CachePort`/`ValkeyCacheAdapter` baseline): `pc-task-1492` (`platform-engramory`, `red`, human consent, `Resolved`, PR `#13` `94cc335`)
+  - `TASK-2` (`CHG-015`): `pc-task-1452` (`platform-engramory`, `red`, human consent, `Resolved`, PR `#14` `d6a2bb6`, depends on `pc-task-1451`)
+  - `TASK-3` (`CHG-016`): `pc-task-1453` (`platform-engramory`, `red` escalated from `yellow`, human consent, `Resolved`, PR `#15` `90932c8`, depends on `pc-task-1451`, `pc-task-1452`)
+  - `TASK-4` (`CHG-017`): `pc-task-1454` (`platform-engramory`, `red` escalated from `yellow`, human consent, `Resolved`, PR `#16` `eb9b030`, depends on `pc-task-1452`, `pc-task-1453`)
+  - `TASK-5` (`DIR2C`, `PLAT-161`): `pc-task-1455` (`platform-stage-ops`, `red`, human consent, `Resolved`, PR `#182` `c393cd3`, depends on `pc-task-1451`..`pc-task-1454`)
+  - Drift reconciliation & governance closeout: `62e60cd` (PR `#19`) and `pc-task-1647` (`ADR-12` + Plane-B refresh + Valkey/24x7 ops runbook)
 - **Selected Independent Review Lenses:** Google (Design Doc & SRE Invariants), Anthropic (Agent/Tool Contracts & Evaluation Loop), AWS (Well-Architected Reliability, Least Privilege & EaC), Microsoft (STRIDE Threat Modeling & Backward-Compatible Contracts)
 
 ---
