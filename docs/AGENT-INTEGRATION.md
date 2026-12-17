@@ -72,16 +72,13 @@ Paste into the vendor's instruction file:
 This repo uses Engramory as agent memory (CLI: `engramory`; requires a one-time
 `engramory init` — see `docs/INSTALL.md`).
 
-- **Session start:** `engramory --json memory search --query "<current task topic>"`
-  and read the hits before repeating work.
-- **When you learn a durable fact** (decision, constraint, lesson, outcome —
-  not transcripts, never secrets/credentials/personal data):
-  `engramory memory add --content "<the fact>" --kind <decision|error|outcome|note>`
-  then `engramory memory distill` to make it retrievable.
+- **Session start / read-after-write:** `engramory --json memory search --query "<current task topic>"` (optionally filtered by `--memory-types semantic,procedural` on MCP `memory_search`); use `memory_recent_episodes` when immediate L1 working-memory recall is needed before distillation.
+- **When you learn a durable fact** (decision, constraint, lesson, outcome — not transcripts, never secrets/credentials/personal data):
+  `engramory memory add --content "<the fact>" --kind <decision|error|outcome|note>`, then trigger reflection via `engramory memory distill` or MCP `memory_distill` (subject to `ENGRAMORY_DISTILL_COOLDOWN_SEC=60` and configured `ENGRAMORY_DISTILLER_MODEL`).
 - **After using a retrieved hit:** close the loop —
   `engramory memory feedback --retrieval-id <id> --outcome <useful|not_useful|harmful>`.
 - **When a memory is wrong/superseded:**
-  `engramory memory forget --memory-id <id> --reason "<why>"`.
+  use MCP `memory_supersede` for atomic replacement, or retire directly via `engramory memory forget --memory-id <id> --reason "<why>"`.
 
 Global flags: `--json` and `--config` must precede the command (e.g. `engramory --json memory search ...`).
 Exit codes: 0 ok · 1 rejected (authz deny / invalid input; boundary working, do not route around) ·

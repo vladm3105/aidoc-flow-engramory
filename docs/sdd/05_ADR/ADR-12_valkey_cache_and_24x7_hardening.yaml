@@ -1,0 +1,285 @@
+# =============================================================================
+# ADR-12_valkey_cache_and_24x7_hardening.yaml — Architecture Decision Record (SDD Layer 05)
+# 3-Tier Fail-Open Valkey Cache, Nonce-Epoch Invalidation, Zero-Lua Rate Limiting & 24x7 Worker Hardening
+# @ears: EARS.01.03.a100
+# @bdd: BDD.01.03.a100
+# =============================================================================
+
+id: ADR-12
+doc_id: ADR-12
+title: "3-Tier Fail-Open Valkey Cache, Nonce-Epoch Invalidation, Zero-Lua Rate Limiting & 24x7 Worker Hardening"
+
+metadata:
+  schema_version: "1.0"
+  framework_version: "0.96.25"
+  document_type: "adr-document"
+  layer: 5
+  lifecycle: mvp-prod-newmvp
+  total_sections: 14
+  last_updated: "2026-12-16"
+  validation:
+    gate: "BTV PASS / FAIL"
+    note: "BTV PASS/FAIL is the deterministic gate; heuristic percentage scores are retired."
+  c4_level:
+    value: none
+  deliverable_type:
+    value: code
+
+# =============================================================================
+# Section 1: Document Control
+# =============================================================================
+document_control:
+  status: Accepted
+  date: "2026-12-16"
+  decision_makers:
+    - "System Architect"
+    - "Platform Engineering Lead"
+  author: "Antigravity Agent (pc-task-1647)"
+  version: "1.0"
+  revision_history:
+    - version: "1.0"
+      date: "2026-12-16T00:00:00"
+      author: "Antigravity Agent (pc-task-1647)"
+      changes: "Codify PLAN-027 (CHG-014..CHG-017, IPLAN-14..IPLAN-17) Valkey 3-tier cache, nonce-epoch invalidation, zero-Lua rate limiting, SSE gateway, circuit breakers, and 24x7 worker lease/retention architecture."
+
+# =============================================================================
+# Section 2: Context
+# =============================================================================
+context:
+  problem_statement: |
+    Under 24x7 multi-agent workloads, PostgreSQL-only execution created read-after-write blind spots
+    during the distillation interval, synchronous UPDATE MVCC churn on memories per read, duplicate
+    LiteLLM embedding calls, O(N) cache-purge hazards, 100ms SSE polling loops, uncoordinated
+    multi-worker reflection runs, and unbounded retention growth across episodes and retrievals.
+  business_driver: |
+    Deliver sub-second L1 read-after-write continuity, fail-open low-latency retrieval, multi-worker
+    horizontal safety, and bounded database/SSE growth without compromising ADR-01 PostgreSQL canonicality
+    or ADR-06 fail-closed authorization and audit guarantees.
+  key_constraints:
+    - "PostgreSQL 18 remains canonical spine (ADR-01); Valkey outages MUST degrade fail-open to direct Postgres/LiteLLM execution."
+    - "Authorization (authz) and audit_records writes ALWAYS execute on every request; cached results never bypass tenant/scope ACLs."
+    - "Core modules (engramory.core.memory_cache, circuit_breaker, telemetry_batcher) stay stdlib + ports only (zero direct redis imports)."
+    - "Shared Valkey deployments forbid O(N) SCAN/DEL wildcard purges and avoid Lua scripts for rate limiting."
+    - "Database schema rollbacks stay PgBouncer-compatible via bounded lock_timeout transactions (migrations 0014 and 0015)."
+  technical_context: |
+    Implemented across PLAN-027 (CHG-014..CHG-017, IPLAN-14..IPLAN-17) using Valkey 8 (redis>=5.2.0
+    behind CachePort), NATS JetStream wake-up events, Postgres distillation_leases and memory_usage_stats,
+    and stdlib CircuitBreaker / OTLP telemetry components.
+
+# =============================================================================
+# Section 3: Decision
+# =============================================================================
+decision:
+  chosen_solution:
+    id: "ADR.01.05.a120"
+    title: "3-Tier Fail-Open Valkey Cache with Nonce-Epoch Invalidation, Zero-Lua ZSET Rate Limits, Event-Driven SSE & Sidecar Worker Leases"
+    description: |
+      Adopt four coordinated 24x7 runtime pillars while preserving PostgreSQL as single source of truth:
+      (1) 3-tier fail-open ValkeyCacheAdapter behind CachePort (<=150ms socket timeout);
+      (2) nonce-initialized monotonic invalidation epochs embedded in hashed search cache keys;
+      (3) zero-Lua MULTI/EXEC ZSET sliding-window rate limiting, event-driven SSE gateway, and CircuitBreaker adapters;
+      (4) PgBouncer-safe distillation_leases, async RetrievalTelemetryBatcher to memory_usage_stats, and FK-safe retention sweeps.
+  key_components:
+    - name: "3-Tier Fail-Open Cache (CachePort / ValkeyCacheAdapter)"
+      role: "Tier-1 L1 working-memory ring buffer (eng:l1:{h}, eng:l1:sess:{h}, eng:l1:sessidx:{h}; cap 100, TTL 7200s) with PG episode fallback; Tier-2 float32[1536] query embedding cache (eng:emb:{h}; 6144 bytes, TTL 21600s); Tier-3 epoch-keyed L2/L0 read cache (eng:l2s:{h}, eng:l0k:{h}; TTL 120s) and L3 profile cache (eng:prof:{h}; TTL 300s)."
+    - name: "Nonce-Initialized Monotonic Epoch Invalidation"
+      role: "Per-tenant epoch counters (eng:epoch:{h}, TTL 86400s) embedded in L2/L0 cache keys and atomically incremented on upsert, promote, forget, supersede, feedback, consolidate, or ingest — zero O(N) SCAN/DEL."
+    - name: "Zero-Lua Rate Limiter, SSE Gateway & Circuit Breakers"
+      role: "MULTI/EXEC ZSET sliding-window limiter (READ_RPM=600, WRITE_RPM=120, WINDOW_SEC=60; HTTP 429 / JSON-RPC -32029), bounded SSE sessions (MAX_SSE_SESSIONS=256, IDLE=1800s, KEEPALIVE=15s), and consecutive-failure CircuitBreaker for LiteLLM and Neo4j (threshold=5, reset=30.0s)."
+    - name: "PgBouncer-Safe Leases, Async Usage Stats & FK-Safe Retention"
+      role: "distillation_leases + Valkey reflect leases (TTL 120s), RetrievalTelemetryBatcher flushing to sidecar memory_usage_stats (Migration 0014), and batched FK-safe retention pruning with fk_memories_supersedes ON DELETE SET NULL (Migration 0015)."
+  implementation_approach:
+    mvp_scope: |
+      Deployed across CHG-014..CHG-017 and platform-stage-ops PLAT-161 using ENGRAMORY_CACHE_URL ACL credentials and paired down-migrations 0014/0015.
+    next_cycle_scope: |
+      Monitor cache hit ratios, circuit breaker transitions, and retention batch throughput via OTLP telemetry.
+
+# =============================================================================
+# Section 4: Alternatives Considered
+# =============================================================================
+alternatives:
+  considered:
+    - id: "ADR.01.05.b121"
+      name: "TTL-Only Cache Expiration Without Mutation Epochs"
+      selected: false
+      source: "Simple Caching Pattern"
+      decision: "Rejected — allows memory_forget or harmful feedback updates to remain readable until TTL expiry."
+    - id: "ADR.01.05.b122"
+      name: "Redis/Valkey SCAN + DEL Wildcard Invalidation and Lua Rate-Limit Scripts"
+      selected: false
+      source: "Ad-hoc Cache Pattern"
+      decision: "Rejected — SCAN causes O(N) latency spikes on shared instances and Lua scripts complicate Valkey ACL sandboxing compared to MULTI/EXEC ZSET."
+    - id: "ADR.01.05.b123"
+      name: "Synchronous In-Request UPDATE memories + Polling SSE Gateway"
+      selected: false
+      source: "Legacy MVP Pattern"
+      decision: "Rejected — causes hot-row MVCC bloat on every read and 100ms asyncio polling overhead per idle SSE client."
+    - id: "ADR.01.05.b124"
+      name: "3-Tier Fail-Open Valkey Cache + Nonce Epochs + Zero-Lua ZSET + Sidecar Batching"
+      selected: true
+      source: "PLAN-027 Well-Architected Evaluation"
+      decision: "Selected — eliminates hot-path DB bloat and stale-read leaks while remaining strictly fail-open behind CachePort."
+
+# =============================================================================
+# Section 5: Consequences
+# =============================================================================
+consequences:
+  positive_outcomes:
+    - id: "ADR.01.05.c121"
+      outcome: "Immediate L1 read-after-write visibility across requests without blocking memory_add on LLM distillation."
+    - id: "ADR.01.05.c122"
+      outcome: "Instant cache invalidation across replicas on memory forget, supersede, or harmful quarantine via O(1) epoch increment."
+    - id: "ADR.01.05.c123"
+      outcome: "Zero MVCC write amplification on memories table during high-volume memory_search workloads."
+  tradeoffs_and_risks:
+    - id: "ADR.01.05.c124"
+      tradeoff: "Adds operational dependency on Valkey ACL secrets and optional OTLP / SSE tuning parameters."
+      impact: Low
+      mitigation: "Clearing ENGRAMORY_CACHE_URL disables ValkeyCacheAdapter immediately in fail-open mode, reverting cleanly to Postgres and local rate windows."
+  cost_estimate:
+    mvp_cost: "Shared Stage Valkey 8 container (DB 3) already provisioned"
+    ongoing_monthly: "$0 incremental infrastructure cost"
+    notes: "Capped key TTLs (120s-86400s) and fixed-size 6144-byte float32 embeddings bound RAM usage."
+
+# =============================================================================
+# Section 6: Architecture Flow
+# =============================================================================
+architecture_flow:
+  decision_sequence:
+    intent:
+      diagram_type: sequence
+      scope_boundary: "3-Tier Cache Lookup, Epoch Invalidation & Async Telemetry Path"
+      upstream_refs: "ADR-01, ADR-02, ADR-05, ADR-06"
+      downstream_refs: "SPEC-01, SPEC-03, SPEC-06"
+    tag: "@diagram: sequence-valkey-24x7"
+    diagram:
+      type: sequenceDiagram
+      content: |
+        sequenceDiagram
+            participant Caller as MCP / CLI Caller
+            participant RL as ZSET Rate Limiter
+            participant Surf as AccessSurface
+            participant VK as ValkeyCacheAdapter
+            participant PG as PostgreSQL 18
+            participant TB as RetrievalTelemetryBatcher
+            Caller->>RL: Request (tenant/subject)
+            RL->>VK: MULTI ZREMRANGEBYSCORE/ZCARD/ZADD
+            VK-->>RL: count (429 / -32029 if exceeded)
+            RL->>Surf: Forward authorized call
+            Surf->>Surf: authz check + audit_records
+            Surf->>VK: MGET epoch + L1 + L2 search key
+            alt Cache hit and healthy Valkey
+                VK-->>Surf: Fresh L1 + L2 hits
+            else Cache miss or Valkey unreachable (fail-open)
+                Surf->>PG: Query episodes + memories (hybrid RRF)
+                PG-->>Surf: Canonical rows
+                Surf->>VK: Best-effort SET cached payload
+            end
+            Surf->>TB: Enqueue retrieval stats (non-blocking)
+            TB->>PG: Batched INSERT memory_retrievals + UPSERT memory_usage_stats
+            Surf-->>Caller: Scoped MemoryHits
+
+# =============================================================================
+# Section 7: Implementation Assessment
+# =============================================================================
+implementation_assessment:
+  mvp_phases:
+    - phase: "IPLAN-14 (CHG-014)"
+      scope: "Infiro distiller routing, memory_supersede, weighted ranking, Migration 0014"
+      risk: "Low — additive schema + paired down-migration 0014"
+    - phase: "IPLAN-15 (CHG-015)"
+      scope: "CachePort, ValkeyCacheAdapter, pooled LiteLLMAdapter, 3-tier cache"
+      risk: "Low — fail-open behind CachePort"
+    - phase: "IPLAN-16 (CHG-016)"
+      scope: "Scope-isolated L2 GraphRAG, worker leases, NATS wake, memory_distill, RetrievalTelemetryBatcher"
+      risk: "Low — lease TTLs prevent deadlock"
+    - phase: "IPLAN-17 (CHG-017)"
+      scope: "Event-driven SSE, Migration 0015 retention, ZSET rate limits, CircuitBreaker, OTLP"
+      risk: "Low — paired down-migration 0015"
+  rollback_plan:
+    strategy: "Disable ENGRAMORY_CACHE_URL for instant Postgres fallback; apply db/migrations/down/0015_*.sql then 0014_*.sql under lock_timeout='5s' if schema reversal is required."
+    trigger: "Sustained Valkey serialization mismatch, regression in retrieval accuracy, or unexpected retention deletion"
+    estimated_effort: "< 5 minutes via Stage EaC PR"
+  monitoring_baseline:
+    - metric: "/health readiness HTTP status (postgres, neo4j, valkey, nats)"
+      target: "200 OK"
+      alert_threshold: "HTTP 503 or Valkey latency > 150ms"
+
+# =============================================================================
+# Section 8: Verification
+# =============================================================================
+verification:
+  acceptance_criteria:
+    - "task sdd:check passes with zero graph violations (BTV PASS)"
+    - "task check and task ci pass across unit and offline suites"
+    - "Valkey outage degrades fail-open without failing memory_add or memory_search"
+    - "Rate limit saturation returns HTTP 429 / JSON-RPC -32029 without Lua dependencies"
+    - "CircuitBreaker opens after 5 consecutive LiteLLM/Neo4j failures and probes after 30.0s"
+
+# =============================================================================
+# Section 9: Downstream Impact
+# =============================================================================
+downstream_impact:
+  affected_layers:
+    - "06_SPEC"
+    - "07_TDD"
+    - "08_IPLAN"
+
+# =============================================================================
+# Section 10: Security and Compliance
+# =============================================================================
+security_and_compliance:
+  scans_required:
+    - "gitleaks secret detection (no Valkey ACL credentials in code)"
+    - "semgrep static analysis + test_no_vendor_imports.py"
+  compliance_frameworks:
+    - "Ecosystem Governance Standard (DOC-FM-000 & SDD-GRAPH v2.0)"
+
+# =============================================================================
+# Section 11: Traceability
+# =============================================================================
+traceability:
+  upstream:
+    - "@ears: EARS.01.03.a100"
+    - "@bdd: BDD.01.03.a100"
+  downstream:
+    - "SPEC-01"
+    - "SPEC-02"
+    - "SPEC-03"
+    - "SPEC-04"
+    - "SPEC-06"
+
+# =============================================================================
+# Section 12: Related Decisions
+# =============================================================================
+related_decisions:
+  supersedes: []
+  superseded_by: []
+  related:
+    - "ADR-01"
+    - "ADR-02"
+    - "ADR-05"
+    - "ADR-06"
+    - "ADR-07"
+
+# =============================================================================
+# Section 13: Glossary
+# =============================================================================
+glossary:
+  terms:
+    - term: "Nonce-Epoch Invalidation"
+      definition: "Per-tenant nonce-initialized counter embedded in hashed cache keys and incremented on mutation to invalidate stale reads in O(1)."
+    - term: "Fail-Open Cache"
+      definition: "Caching contract where transport errors or timeouts never block canonical PostgreSQL or LiteLLM execution."
+    - term: "Zero-Lua Rate Limiter"
+      definition: "Sliding-window ZSET counter built exclusively from pipelined MULTI/EXEC commands without server-side Lua eval."
+
+# =============================================================================
+# Section 14: Appendix
+# =============================================================================
+appendix:
+  references:
+    - "plans/PLAN-027_memory-integration-cache-and-24x7-readiness.md"
+    - "docs/runbooks/valkey_cache_and_24x7_ops.md"
+    - "db/migrations/0014_episode_index_and_usage_stats.sql"
+    - "db/migrations/0015_retention_and_audit_hygiene.sql"
