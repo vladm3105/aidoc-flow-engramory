@@ -1,3 +1,17 @@
+---
+id: doc-engramory-agent-integration
+title: "Using Engramory from an AI Agent"
+kind: integration-guide
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "src/engramory/cli.py"
+  - "src/engramory/mcp/server.py"
+last_verified: 2026-12-16
+---
+
 # Using Engramory from an AI agent — any vendor
 
 > How an AI coding agent of any vendor uses Engramory as its memory, through

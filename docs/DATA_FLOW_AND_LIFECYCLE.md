@@ -1,3 +1,18 @@
+---
+id: doc-engramory-data-flow-lifecycle
+title: "Data Flow, Lifecycle & Graph Retrieval Architecture"
+kind: architecture
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "src/engramory/access/surface.py"
+  - "src/engramory/core/memory_cache.py"
+  - "src/engramory/core/repository.py"
+last_verified: 2026-12-16
+---
+
 # Data Flow, Lifecycle & Graph Retrieval Architecture
 
 ## 1. Architectural Foundation & Topology

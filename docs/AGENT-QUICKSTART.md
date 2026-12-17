@@ -1,3 +1,17 @@
+---
+id: doc-engramory-agent-quickstart
+title: "Agent Quickstart — Remember and Retrieve Your First Memory"
+kind: integration-guide
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "src/engramory/cli.py"
+  - "src/engramory/access/surface.py"
+last_verified: 2026-12-16
+---
+
 # Agent Quickstart — remember and retrieve your first memory
 
 Engramory is the aidoc-flow workspace's memory plane: agents store episodes,

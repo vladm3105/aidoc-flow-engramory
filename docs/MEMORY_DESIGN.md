@@ -1,3 +1,18 @@
+---
+id: doc-engramory-memory-design
+title: "Layered Agent Memory — Design"
+kind: architecture
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "src/engramory/core/memory.py"
+  - "src/engramory/core/memory_cache.py"
+  - "src/engramory/workers/distillation.py"
+last_verified: 2026-12-16
+---
+
 # Layered Agent Memory — Design
 
 *June 22, 2026 · Designing short-term + long-term + per-agent distilled memory on top of AI Knowledge RAC*

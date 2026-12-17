@@ -1,5 +1,14 @@
 ---
+id: doc-engramory-adr-index
 title: "ADR-00: Architecture Decision Record Index"
+kind: index
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "docs/sdd/05_ADR/*.yaml"
+last_verified: 2026-12-16
 tags:
   - adr
   - index
