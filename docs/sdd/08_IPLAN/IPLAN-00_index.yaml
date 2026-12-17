@@ -5,8 +5,8 @@ metadata:
   schema_version: "1.0"
   document_type: "iplan-registry"
   layer: 8
-  total_plans: 15
-  last_updated: "2026-12-06"
+  total_plans: 17
+  last_updated: "2026-12-16"
 
 registry:
   plans:
