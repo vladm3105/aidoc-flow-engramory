@@ -167,7 +167,8 @@ architecture_flow:
             VK-->>RL: count (429 / -32029 if exceeded)
             RL->>Surf: Forward authorized call
             Surf->>Surf: authz check + audit_records
-            Surf->>VK: MGET epoch + L1 + L2 search key
+            Surf->>VK: MGET epoch (eng:epoch) + L1 ring buffer (eng:l1)
+            Surf->>VK: GET epoch-keyed L2 search key (eng:l2s)
             alt Cache hit and healthy Valkey
                 VK-->>Surf: Fresh L1 + L2 hits
             else Cache miss or Valkey unreachable (fail-open)

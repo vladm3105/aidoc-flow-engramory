@@ -71,6 +71,9 @@ Engramory pairs canonical PostgreSQL 18 storage (`ADR-01`) with `ValkeyCacheAdap
 Schema rollbacks MUST execute inside bounded `lock_timeout = '5s'` transactions in strict reverse order (`0015` first, then `0014`) using a `SUPERUSER` or `BYPASSRLS` Postgres role (required when altering `FORCE ROW LEVEL SECURITY` tables). Run against direct Postgres `:5432` (bypassing PgBouncer `:6432`):
 
 ```bash
+# Step 0: Stop or roll back engramory-mcp and engramory-worker to a pre-0014 build via Stage EaC
+#         so live replicas do not contend on locks or query dropped sidecar tables (memory_usage_stats, distillation_leases)
+
 # Step 1: Roll back Migration 0015 (drops retention indexes and restores default memories_supersedes_fkey)
 psql "$ENGRAMORY_SUPERUSER_DSN" -v ON_ERROR_STOP=1 -f db/migrations/down/0015_retention_and_audit_hygiene.sql
 
@@ -78,7 +81,7 @@ psql "$ENGRAMORY_SUPERUSER_DSN" -v ON_ERROR_STOP=1 -f db/migrations/down/0015_re
 psql "$ENGRAMORY_SUPERUSER_DSN" -v ON_ERROR_STOP=1 -f db/migrations/down/0014_episode_index_and_usage_stats.sql
 ```
 
-Verify post-rollback table state and ensure `engramory-worker` does not write telemetry into dropped sidecar tables before restarting application replicas.
+Verify post-rollback table state and ensure running replicas are pinned to a compatible build before re-enabling traffic.
 
 ## 3. SSE Gateway, Distillation Routing, Retention & Health Probes
 

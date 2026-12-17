@@ -22,8 +22,9 @@ honoring `ENGRAMORY_DISTILLER_MODEL` and `ENGRAMORY_DISTILL_COOLDOWN_SEC=60`)
 projects episodes into typed retrievable **memories**. `memory search`
 (with optional `memory_types` filtering) returns scored hits, each carrying a
 `retrieval_id`. `memory feedback` records whether a hit was `useful`,
-`not_useful`, or `harmful`, while `memory_supersede` atomically replaces
-superseded facts — this drives confidence updates, so **always close the loop**.
+`not_useful`, or `harmful` — this drives confidence updates, so **always close
+the loop**. `memory_supersede` atomically replaces superseded facts while
+preserving provenance lineage.
 
 ## Track A — AI agent in a terminal
 

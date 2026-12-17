@@ -72,7 +72,7 @@ Paste into the vendor's instruction file:
 This repo uses Engramory as agent memory (CLI: `engramory`; requires a one-time
 `engramory init` — see `docs/INSTALL.md`).
 
-- **Session start / read-after-write:** `engramory --json memory search --query "<current task topic>"` (optionally filtered by `--memory-types semantic,procedural` on MCP `memory_search`); use `memory_recent_episodes` when immediate L1 working-memory recall is needed before distillation.
+- **Session start / read-after-write:** `engramory --json memory search --query "<current task topic>"` (optionally filtered by `memory_types: ["semantic", "procedural"]` on MCP `memory_search`); use `memory_recent_episodes` when immediate L1 working-memory recall is needed before distillation.
 - **When you learn a durable fact** (decision, constraint, lesson, outcome — not transcripts, never secrets/credentials/personal data):
   `engramory memory add --content "<the fact>" --kind <decision|error|outcome|note>`, then trigger reflection via `engramory memory distill` or MCP `memory_distill` (subject to `ENGRAMORY_DISTILL_COOLDOWN_SEC=60` and configured `ENGRAMORY_DISTILLER_MODEL`).
 - **After using a retrieved hit:** close the loop —
