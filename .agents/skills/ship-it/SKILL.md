@@ -1,7 +1,7 @@
 ---
 name: ship-it
 description: >-
-  Watch required CI checks and drive autonomous PR merge-on-green across Split-Forge (`dev` on Gitea via `task autoship` + server `.gitea/workflows/auto-merge.yml`, and `staging`/`main` on GitHub via `task autopromote` + `.github/workflows/auto-merge.yml`). Never invoke raw `gh pr merge` directly where harness guardrails apply; clean up worktrees strictly before deleting branches (`[I-02]`).
+  Watch required CI checks and drive autonomous PR merge-on-green across Gitea-Primary Promotion (`dev -> staging -> main` on Gitea via `task autoship` / `task autopromote` + `.gitea/workflows/auto-merge.yml`) and one-way GitHub backup (`task mirror`), with explicit opt-in Split-Forge (`PROMOTION_FORGE=github`) support. Never invoke raw `gh pr merge` directly where harness guardrails apply; clean up worktrees strictly before deleting branches (`[I-02]`).
 # Edit/Write and the git merge/commit/add/push verbs are scoped by §§1.1/2.1,
 # not by this list: conflict resolution and fixes stay on the PR's branch,
 # and anything the PR does not own ends the loop (bail-out).
@@ -28,11 +28,12 @@ opening it. This is that stretch, and nothing else.
 If this file and the global `AGENTS.md` disagree, the policy wins and the
 disagreement is a defect **here**.
 
-**Split-Forge and Harness Guardrail Routing First.**
+**Gitea-Primary Promotion and Harness Guardrail Routing First.**
 In `aiops-harness` repositories, **NEVER run raw `gh pr merge` directly** — `PreExecutionShellGuard` (`aiops_harness/execution/guard.py`) blocks raw `gh pr merge` commands. Route all autonomous deliveries through canonical Taskfile/harness controls:
 
-- **Gitea integration (`dev`, default remote `gitea`):** Push and open/attest via `task autoship` (or `task ship` with operator authorization when touching protected CI/governance files), wait/merge on green via `task -x pr-status -- --watch` or server-side `.gitea/workflows/auto-merge.yml` (posts `signoff` + `review` onto `merge_commit_sha` and deletes the merged feature branch). Then run `task mirror` to fast-forward `gitea/dev -> github/dev`.
-- **GitHub promotion (`staging` and `main`, `PROMOTION_AUTONOMOUS="staging main"`):** Open one-hop promotion PRs (`dev -> staging -> main`) via `task autopromote -- <branch>`. Server-side `.github/workflows/auto-merge.yml` (`workflow_run` on `verify` and `Branch promotion policy`) verifies exact-SHA status checks and merges via `--merge` (NEVER `--squash` and NEVER `--delete-branch`, preserving `dev` and `staging`). On GitHub Free private repos where `.protected == false`, `--auto` is skipped and the workflow executes the gated merge without human confirmation.
+- **Gitea integration (`dev`, default remote `gitea`):** Ensure the branch is fresh against `gitea/dev` via merge-only `task sync` (`REQUIRE_FRESH_BASE=1` refuses stale `task review` and `task autoship`; never rebase pushed commits or force-push). All tasks MUST be shipped by the agent via `task review` + `task autoship` (never ask a human operator to run `task ship`). Wait/merge on green via `task -x pr-status -- --watch` or server-side `.gitea/workflows/auto-merge.yml` (posts `signoff` + `review` onto `merge_commit_sha` and deletes the merged feature branch). If policy warnings (including protected config edits) or test deletions require approval, invoke Stage Paperclip's independent LLM reviewer/judge gate via `aiops-harness paperclip review-evaluate` (which calls `POST /api/v1/issues/<pc-task-id>/review-evaluate` with `404`/`405` fallback to `/judge-evaluate`, passing `"generator_models": ["<family>"]` as a plural array plus `ci_passed` and `changed_paths`; `check-approval` and `lib.sh` accept both `llm_reviewer` and `llm_judge` on `yellow`-tier tasks); use `aiops-harness paperclip update <id> --plan-ref ... --yellow-review-tier ... --generator-model ... --env stage` to stamp plan metadata and `aiops-harness paperclip post-notice <id> --message "<text>" --env stage` for notices (no positional message or `--agent` flag); if escalated to `BlockedOnApproval` / `EscalatedToHuman`, obtain human approval in Paperclip UI or via TTY-gated operator CLI break-glass (`aiops-harness paperclip approve`, see [PAPERCLIP_BREAKGLASS_APPROVAL_CLI_RUNBOOK.md](../../../docs/PAPERCLIP_BREAKGLASS_APPROVAL_CLI_RUNBOOK.md)) and then re-run `task autoship` (for upfront plan envelopes under `PLAN-015`, use UI `/approve-plan`, TTY-gated break-glass `aiops-harness paperclip approve-plan`, or autonomous 2-of-2 LLM-Operator `aiops-harness paperclip request-plan-approval [--wait-veto]`, managing any cancelable `plan_approval_gate` HOTL veto window via UI or TTY-gated `aiops-harness paperclip veto-window approve-now|veto`).
+  - **Worktree & Hub-Parity Guardrails:** Always wrap env sourcing in `set -a && . ~/.config/environment.d/aiops-stage.conf && set +a` (plain `source` leaves variables unexported to `.ci/bin/review` subprocesses). For repos whose tests reference sibling repos via `../` (e.g. `aiops-flow` -> `../aiops-edge-runner/src`), place the feature worktree as a sibling (`../<repo>-<slug>`) rather than under `.worktrees/`, and run `rm -rf .venv` after any `git worktree move` so `uv` regenerates valid shebangs. In **`aiops-harness` self-worktrees**, `Taskfile.yml` binds `AIOPS_HARNESS_ROOT` to `{{.ROOT_DIR}}` and `.ci/bin/lib.sh` prefers the active harness worktree over any ambient `AIOPS_HARNESS_ROOT` (unless `AIOPS_HARNESS_FORCE_ROOT=1`); still `unset PAPERCLIP_BEARER_TOKEN PAPERCLIP_API_TOKEN` AND **prepend `<worktree>/.venv/bin` to `PATH`** (never rely on a stale main checkout `.venv/bin`, which can lack newer `paperclip check-approval` subcommands) before running `task review` or `task autoship` (exporting Stage tokens into pytest breaks `test_openbao_env_file_mode_0600_resolves_paperclip_token`), and set `PAPERCLIP_ISSUE_CMD='<worktree>/.venv/bin/aiops-harness paperclip get --env stage'` (or `'uv run --project <workspace-root>/aiops-harness aiops-harness paperclip get --env stage'`, invoked via `bash -c` in `paperclip_issue_text()` in `.ci/bin/lib.sh`, reusing `OPENBAO_ENV_FILE=/dev/shm/paperclip-stage-operator.env`) for `--issue pc-task-*`. Before syncing `AGENTS.md` or diagnosing hub-parity test failures, verify `git -C "$AIOPS_HARNESS_ROOT" rev-list --left-right --count HEAD...gitea/dev` — never downgrade a spoke's `AGENTS.md` against a behind-`gitea/dev` local `aiops-harness` checkout (use a clean detached `aiops-harness` worktree at `gitea/dev` if local `aiops-harness` has uncommitted work).
+- **Gitea-Primary Promotion & One-Way GitHub Backup (`staging` and `main`, `PROMOTION_AUTONOMOUS="staging main"`):** Open one-hop promotion PRs (`dev -> staging -> main`) directly on Gitea via `task autopromote -- <branch>`. Server-side `.gitea/workflows/auto-merge.yml` verifies exact-SHA status checks (`verify`, `verify-source` with Ed25519 attestation in `refs/notes/gitea-verify`) and merges via `--merge` (NEVER `--squash`, and setting `delete_branch_after_merge: false` so `dev` and `staging` survive). Afterward (or on cadence), run `task mirror` to push a one-way offsite backup (`dev`, `staging`, `main`, `v*` tags, `refs/notes/gitea-verify`) to `github` without blocking promotions (`MIRROR_GATE_ON_PROMOTE=0`). When a repo explicitly opts into Split-Forge (`PROMOTION_FORGE=github`), promotion PRs route to `.github/workflows/auto-merge.yml`.
 - **Standalone non-harness GitHub repos only:** Only where `aiops-harness` guardrails do not apply and the remote is pure GitHub (`gh repo view`), use `gh` commands below directly. For internal Gitea execution PRs managed by `platform-temporal` `ExecutePaperclipTaskWorkflow`, Temporal handles SHA-bound CI and SoD gate reconciliation directly via `gitea_activities.py`.
 
 **The seam with `superpowers:finishing-a-development-branch`.** Where that
@@ -146,10 +147,10 @@ git push origin <pr-branch>
 ```
 
 Where a standalone GitHub repository uses native auto-merge, **verify branch protection first, then
-re-arm immediately** — GitHub will not do it for you. In `aiops-harness` Split-Forge repos, **never run `gh pr merge` directly** (`PreExecutionShellGuard` blocks it); use `task -x pr-status -- --watch` or `task autopromote -- <branch>` so `.github/workflows/auto-merge.yml` handles check-gated `--merge` (without `--squash` or `--delete-branch`, and skipping `--auto` on GitHub Free `.protected == false` repos):
+re-arm immediately** — GitHub will not do it for you. In `aiops-harness` Gitea-primary (and Split-Forge) repos, **never run `gh pr merge` directly** (`PreExecutionShellGuard` blocks it); use `task -x pr-status -- --watch` or `task autopromote -- <branch>` so `.gitea/workflows/auto-merge.yml` (or `.github/workflows/auto-merge.yml` when `PROMOTION_FORGE=github`) handles check-gated `--merge` (without `--squash` or `--delete-branch`):
 
 ```sh
-task -x pr-status -- --watch       # Split-Forge / aiops-harness (preferred)
+task -x pr-status -- --watch       # Gitea-primary / aiops-harness (preferred)
 # Standalone non-harness GitHub repo only:
 gh pr merge <N> --auto --merge     # or --squash / --rebase, per the repo (§3)
 ```
@@ -158,6 +159,10 @@ gh pr merge <N> --auto --merge     # or --squash / --rebase, per the repo (§3)
 mean the branch is thrashing against a moving base — stop, report, escalate.
 Same for any Class 2 file discovered mid-resolution: abort the merge, do not
 resolve around it.
+
+### 1.2 Gitea-Primary & Paperclip Judge Guardrails
+
+In `aiops-harness` repositories using `.gitea/workflows/verify.yml` (`paperclip-judge`) and `.gitea/workflows/auto-merge.yml`, inspect the 21 Gitea seams (worktree `AIOPS_HARNESS_ROOT`, `InGiteaCI` transition, active `pc-task-*` first, `PAPERCLIP_GENERATOR_MODEL` SoD, `pr-status` races, incident PR binding, Alpine `runsc` constraints, `auto-merge.yml` reruns, worktree Paperclip auth, post-merge `judge-evaluate` SHA, `ui/` lockfile sync, `feature/*`/`fix/*`/`chore/*` branch prefixes, hermetic test-env unsets, stale `AIOPS_HARNESS_ROOT` `PYTHONPATH` shadowing, `red`-tier sweeper `cns-esc-*` & Plan-Envelope binding, two-hop `task autopromote` on dirty checkouts, `Rubric v3` `plan_ref='missing'` human escalation, pre-approval `git push`, legacy `branch_protections` `HTTP 405` + PR reopen, `release-cutoff` tag collisions + exact path polling + vendored spokes, and pre-existing `github/main` divergence) in [references/gitea-split-forge.md](./references/gitea-split-forge.md) before assuming CI is red or stalled.
 
 ## 2. The merge decision — not yours to restate
 
@@ -200,13 +205,13 @@ this skill owns, and it has steps:
 
 ## 3. Merge and clean up
 
-Use the repo's declared convention — never run raw `gh pr merge` in `aiops-harness` Split-Forge repos, and do not squash promotion branches (`staging`/`main`):
+Use the repo's declared convention — never run raw `gh pr merge` in `aiops-harness` repos, and do not squash promotion branches (`staging`/`main`):
 
 ```sh
-# Split-Forge / aiops-harness repos:
+# Gitea-primary / aiops-harness repos:
 task autoship                      # Gitea dev feature PR (auto-merges via .gitea/workflows/auto-merge.yml)
-task mirror                        # Sync gitea/dev -> github/dev
-task autopromote -- <branch>       # GitHub staging/main PR (auto-merges via .github/workflows/auto-merge.yml --merge)
+task autopromote -- <branch>       # Gitea staging/main PR (auto-merges via .gitea/workflows/auto-merge.yml --merge)
+task mirror                        # Sync one-way backup gitea/{dev,staging,main} + v* tags + notes -> github
 # Standalone non-harness GitHub repos only:
 gh pr merge <N> --squash --delete-branch     # or --merge (promotions never delete base/source branch)
 gh pr view <N> --json state,mergedAt --jq '"\(.state) \(.mergedAt)"'   # read it back
@@ -215,9 +220,16 @@ gh pr view <N> --json state,mergedAt --jq '"\(.state) \(.mergedAt)"'   # read it
 **Read the merge back.** A merge command that printed a URL is not proof the PR
 merged — the same read-back discipline `submit-feedback` applies to issue bodies.
 
-If the PR body carried `Closes #N`, the merge closes the issue. **Do not close it
-by hand afterwards** — that step is the one that gets forgotten, and doing both
-is two records of one act.
+If the PR body carried GitHub `Closes #N`, GitHub closes the issue — **do not
+close it by hand afterwards**. Conversely, on Gitea repos carrying
+`Closes: pc-task-*`, Gitea merge does **not** auto-close or distill the task in
+Stage Paperclip: leaving merged tasks in `InGiteaCI` skews control-plane state,
+blocks parent epic closeout, and holds `safe_to_deploy_stage: false` on
+`platform-stage-ops`. Immediately after merge (and live verification for Stage
+cutovers), post closure evidence (`POST /api/v1/issues/{id}/comments` or
+`aiops-harness paperclip post-notice` with verified CLI flags), transition
+`pc-task-*` to `Resolved`, read back `paperclip get <id> --env stage --json`,
+and distill into Stage Engramory.
 
 **Post-merge cleanup & hygiene (mandatory).** Immediately after a merge, return
 the repository to a clean baseline from the main checkout — a standalone

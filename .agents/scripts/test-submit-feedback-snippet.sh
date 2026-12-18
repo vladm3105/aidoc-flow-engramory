@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
-# Test the submit-feedback body round-trip snippet against the shipped text.
-#
-# The snippet shells out to `gh`, so the gate cannot run it — but the defect
-# classes are testable statically. Like test-hook-snippet.sh, this test reads
-# the SHIPPED fence, not a copy. History: the fence once taught
-# `--jq -r '.body'`, which real `gh` rejects (`-r` is a jq flag, not a gh
-# one), yielding an empty file the edit step then pushed over the real body
-# (#189 wiped #188's body exactly this way). The fence must therefore fetch
-# raw via `--template '{{.body}}'` (gh-native, verified live) and refuse to
-# edit from an empty fetch.
+# Test the submit-feedback Paperclip description round-trip snippet against the shipped text.
 #
 # Usage: .agents/scripts/test-submit-feedback-snippet.sh    (exit 0 = all pass)
 
@@ -17,63 +8,60 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SKILL="$ROOT/.agents/skills/submit-feedback/SKILL.md"
 
-pass=0; fail=0
-ok() { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
-no() { fail=$((fail+1)); printf 'FAIL %s\n' "$1"; }
+pass=0
+fail=0
+ok() { pass=$((pass + 1)); printf 'ok   %s\n' "$1"; }
+no() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 
 # The fence is identified by content, not position: ```bash blocks whose body
-# round-trips an issue body through a file.
-snip=$(awk '/^```bash$/{b="";f=1;next} /^```$/{if(f&&b~/--body-file "\$BODY"/){printf "%s",b};f=0;next} f{b=b $0 "\n"}' "$SKILL")
-[ -n "$snip" ] || { no "body round-trip fence not found in submit-feedback/SKILL.md"; echo; echo "passed: $pass   failed: $fail"; exit 1; }
+# round-trips a Paperclip task description through $BODY.
+snip=$(awk '/^```bash$/{b="";f=1;next} /^```$/{if(f&&b~/paperclip update/&&b~/\$BODY/){printf "%s",b};f=0;next} f{b=b $0 "\n"}' "$SKILL")
+[ -n "$snip" ] || { no "Paperclip description round-trip fence not found in submit-feedback/SKILL.md"; echo; echo "passed: $pass   failed: $fail"; exit 1; }
 ok "round-trip fence extracted from shipped text"
 
-# The extraction concatenates every matching fence, so a second fence without
-# the guards would pass on the first fence's. Exactly one may match (#214).
-fences=$(awk '/^```bash$/{f=1;b="";next} /^```$/{if(f&&b~/--body-file "\$BODY"/)c++;f=0;next} f{b=b $0 "\n"} END{print c+0}' "$SKILL")
+# Exactly one round-trip fence may match so guards hold per fence (#214).
+# Replaces legacy `--body-file "\$BODY"` GitHub check with Paperclip `paperclip update --desc`.
+fences=$(awk '/^```bash$/{f=1;b="";next} /^```$/{if(f&&b~/paperclip update/&&b~/\$BODY/)c++;f=0;next} f{b=b $0 "\n"} END{print c+0}' "$SKILL")
 if [ "$fences" -eq 1 ]; then
   ok "exactly one round-trip fence"
 else
   no "expected 1 round-trip fence, found $fences (guards must hold per fence)"
 fi
 
-# The rejected flag must be gone: `--jq -r` makes gh error out, which
-# yields the empty file the edit step then pushes over the real body.
-if printf '%s' "$snip" | grep -Eq -- "--jq -r"; then
-  no "--jq -r present (gh rejects -r; #189)"
+# Complete Paperclip cutover: no legacy gh issue commands in SKILL.md.
+if grep -Fq -- "gh issue" "$SKILL"; then
+  no "legacy gh issue command present in submit-feedback/SKILL.md"
 else
-  ok "no --jq -r fetch"
+  ok "no gh issue commands (100% Paperclip-only)"
 fi
 
-# A bare `--jq '.body'` fetch is the other half of the same trap: it writes
-# a JSON-quoted string that --body-file republishes as literal escapes.
-if printf '%s' "$snip" | grep -Eq -- "--jq '\.body'"; then
-  no "non-raw --jq '.body' fetch present (republishes JSON quoting)"
+# Positive control: fetch existing description cleanly via paperclip get + jq -er.
+if printf '%s' "$snip" | grep -Eq -- "paperclip get .* --json" && printf '%s' "$snip" | grep -Fq -- "jq -er '.description"; then
+  ok "raw paperclip get + jq -er '.description' fetch present"
 else
-  ok "no non-raw exact-body fetch"
+  no "missing paperclip get + jq -er '.description' fetch"
 fi
 
-# The positive control: the fence must fetch raw via --template, else the
-# assertions above pass on a snippet that round-trips nothing.
-if printf '%s' "$snip" | grep -Fq -- "--template '{{.body}}'"; then
-  ok "raw --template fetch present (positive control)"
-else
-  no "no --template '{{.body}}' fetch found"
-fi
-
-# The fence must refuse to edit from an empty fetch, so a failed fetch can
-# never again silently become a body wipe.
+# Non-empty guard prevents wiping a Paperclip task description on failed fetch.
 if printf '%s' "$snip" | grep -Fq -- '[ -s "$BODY" ]'; then
   ok "non-empty guard present"
 else
   no 'no non-empty guard ([ -s "$BODY" ])'
 fi
 
-# The fence must clean up after itself even when interrupted: a session dying
-# between fetch and `rm -f` would otherwise leak repro text into /tmp (#213).
+# Cleanup trap prevents leaking repro text into /tmp on interruption (#213).
 if printf '%s' "$snip" | grep -Fq -- "trap 'rm -f \"\$BODY\"' EXIT"; then
   ok "EXIT trap present"
 else
   no "no EXIT trap on the body temp file"
+fi
+
+# Post-update read-back via paperclip get confirms persisted state.
+after_update=$(printf '%s' "$snip" | sed -n '/paperclip update/,$p')
+if printf '%s' "$after_update" | grep -Eq -- "paperclip get .* --json"; then
+  ok "post-update paperclip get read-back present"
+else
+  no "no post-update paperclip get read-back"
 fi
 
 echo

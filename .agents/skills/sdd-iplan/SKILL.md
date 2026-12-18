@@ -22,15 +22,15 @@ reference its authorizing CHG (`source_chg` / `authorizing_chg`), and list every
 `status` (PENDING/TODO → DONE), mirrored in `traceability.code_inventory` (the universal deliverable sink). A manifest that misses a file the diff touches fails
 the gate the same way a missing IPLAN does.
 
-Keep Stage 1 and Stage 3 distinct: `plans/PLAN-NNN_<slug>.md` is the upstream
+Keep Stage 1 and Stage 3 distinct: `plans/PLAN-NNN_<slug>.md` (or `plans/PLAN-pl-<8hex>_<slug>.md`) is the upstream
 human/agent design plan gated by `check_plan.py` and **never substitutes** for
-Layer-08 `docs/sdd/08_IPLAN/IPLAN-NN_<slug>.swf.yaml` in SDD-governed repos.
+Layer-08 `docs/sdd/08_IPLAN/IPLAN-NN_<slug>.swf.yaml` (or `IPLAN-ip-<8hex>_<slug>.swf.yaml`, compiled via `aiops-harness iplan compile <slice> -o <out> --id auto` or minted via `aiops-harness identity mint --kind ip --repo <repo> --slug <slug> --json`) in SDD-governed repos.
 `aiops-harness iplan verify` enforces strict 3-way YAML manifest parity across
-`CHG-NN.yaml` ↔ `IPLAN-NN.swf.yaml` ↔ `SLICE-NN.graph.yaml` (list `PLAN-NNN`
-inside the 3-way manifest whenever created/edited in the PR). Under the
+`CHG-NN`/`cg-<8hex>` ↔ `IPLAN-NN`/`ip-<8hex>` ↔ `SLICE-NN` (list `PLAN-NNN`/`pl-<8hex>`
+inside the 3-way manifest whenever created/edited in the PR). Paperclip task references accept all 5 forms (`pc-task-*`, `tk-<hex>`, `AIOPS-*`, `BLOCAL-*`, UUIDv7). Under the
 `DOC_GOVERNANCE_CORE.md` §3.13 bootstrap exemption, author upstream artifacts on
-the feature branch in strict order (`PLAN-NNN` [optional] → `CHG-NN` → upstream
-SDD layers → `SLICE-NN` → `IPLAN-NN`) before editing deliverables.
+the feature branch in strict order (`PLAN-NNN`/`pl-<8hex>` [optional] → `CHG-NN`/`cg-<8hex>` → upstream
+SDD layers → `SLICE-NN` → `IPLAN-NN`/`ip-<8hex>`) before editing deliverables.
 
 ## 2. Shape follows the flow
 

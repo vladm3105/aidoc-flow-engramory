@@ -50,3 +50,5 @@ migration integration tests must execute against real PostgreSQL / PgBouncer
 containers (`platform-databases`, `db_svc_paperclip`, `db_svc_litellm`) rather
 than in-memory SQLite mocks.
 
+- **Dynamic bridge-load isolation (`platform_bridge`):** Spoke modules loaded directly via `importlib` by `aiops_harness.platform_bridge` (such as `platform-paperclip/client/adapter.py`) must not execute top-level or runtime `from client.services.<mod> import ...` imports that assume the spoke root is on `sys.path` or traverse package `__init__.py` re-exports; load sibling leaf helpers via cached `importlib.util.spec_from_file_location` on `Path(__file__).resolve().parent`.
+

@@ -35,3 +35,11 @@ When a required check fails, fix every error from the failed logs, push,
 and re-watch from the new head — a previous run's green is not this
 commit's. Stop and report to the human when the same check fails twice
 after a fix attempt, or when the fix reaches beyond the PR's scope.
+
+## 4. Paperclip Approval Gate & Metadata Synchronization
+
+Before invoking `task autoship` on repositories enforced by `verify / paperclip-judge`, keep the active `pc-task-*` synchronized on Stage Paperclip (`--env stage`):
+
+- Bind plan/reviewer metadata via `aiops-harness paperclip update <task_id> --plan-ref <repo:path> --yellow-review-tier <tm|po_pm|cto|cto_popm> --generator-model <concrete-model> --env stage`.
+- For `yellow`-tier evaluations, use `aiops-harness paperclip review-evaluate` (invokes `/api/v1/issues/{id}/review-evaluate` and falls back to `/judge-evaluate` only on HTTP `404`/`405`).
+- Ship approval verification (`aiops-harness paperclip check-approval`, `.ci/bin/lib.sh`, `.ci/bin/ship`) accepts both `llm_reviewer` and legacy `llm_judge` as valid `yellow`-tier automated `approver_type` values; `red`-tier gates, trust-root self-edits, and `ALLOW_TEST_DELETION=1` strictly require `approver_type == "human"`.

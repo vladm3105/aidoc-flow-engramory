@@ -47,19 +47,24 @@ authenticates nowhere in prod). No multi-node clustering on dev/stage (no
 `SCRIPT_DIR`/`REPO_ROOT` resolution; stateful services get
 `stop_grace_period: 30s`; new operational utilities support `--json`.
 
-**IaC & Everything as Code (11, 19, 29, 09 §3.20).** Configuration Inventory
+**IaC & Everything as Code (11, 19, 29, 09 §3.20, PLAN-062).** Configuration Inventory
 and Change Management as a code, Infrastructure as a code, and Documentation as
 a code — use an everything-as-a-code approach as much as possible. All changes
-on `stage` (and `corridor`) must be done via OpenTofu (`tofu/`) and declarative
-configuration management (`manifest.tsv`, `deploy/path_rules.tsv`, `pyinfra`).
-No manual/direct changes on containers or configs on `stage` (no ad-hoc SSH
-config edits, `scp`, or manual container mutations). Manual changes are allowed
-on `dev` (`devd`) only during development, testing, or debugging, and must be
-codified into Git + OpenTofu/configuration management before promoting to
-`stage`. Remote state uses locking (bucket); secret values stay out-of-band or
-SOPS-encrypted tfvars — never plaintext in git; compartments, IAM, networks,
-host manifests, `/etc` ledgers (`etckeeper`), inventory schemas, and BI
-dashboards stay under declarative Git-tracked review.
+deployed to `stage` (`100.88.0.2`) and `corridor` MUST flow exclusively through
+`aiops-harness` (`task review` + `task autoship`) into `platform-stage-ops`
+(`.gitea/workflows/deploy-stage.yml` via OpenTofu `tofu/` and declarative
+configuration management `manifest.tsv`, `deploy/path_rules.tsv`, `pyinfra`).
+No manual/direct deployments or changes on containers or configs on `stage` (no
+ad-hoc SSH config edits, `scp`, `docker` mutations, or direct local `tofu apply`
+/ `stage_ops.py apply` / `task apply`; read-only verification only). All CI/CD
+pipelines are governed exclusively in `aiops-harness` — never create separate
+CI or deploy pipelines in spoke repos. Manual changes are allowed on `dev`
+(`devd`) only during development, testing, or debugging, and must be codified
+into Git + OpenTofu/configuration management before promoting to `stage`. Remote
+state uses locking (bucket); secret values stay out-of-band or SOPS-encrypted
+tfvars — never plaintext in git; compartments, IAM, networks, host manifests,
+`/etc` ledgers (`etckeeper`), inventory schemas, and BI dashboards stay under
+declarative Git-tracked review.
 
 **Identity, Security Gate, and Network (06 §9, 09 §3.4, 30, 32).** `platform-security`
 consolidates the retired `platform-identity` and `platform-authz` repos into a

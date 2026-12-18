@@ -1,7 +1,7 @@
 ---
 name: submit-feedback-chatwoot
 description: >-
-  Use when a bug, defect, documentation error, or improvement idea must be captured via the unified Chatwoot API. Submits structured feedback directly to Chatwoot for automated sanitization and downstream GitHub issue creation via Support Desk, eliminating dual-channel maintenance.
+  Use when a bug, defect, documentation error, or improvement idea must be captured via the unified Chatwoot API. Submits structured feedback directly to Chatwoot for automated sanitization and downstream platform-paperclip task creation via Support Desk (no GitHub/Gitea issues).
 ---
 
 # Submit feedback via Chatwoot (Single Standard)
@@ -15,7 +15,7 @@ The Support Desk (`aiops-agent-support`, formerly `aidoc-flow-support-desk`) act
 sanitizes secrets fail-closed, authorizes the target repository, prevents
 duplicates, derives deterministic correlation identifiers (`UUIDv5 request_id`),
 publishes CloudEvents 1.0 envelopes to NATS JetStream (`DESK_EVENTS` / `INBOX_AIOPS_PM`),
-and files the canonical issue in GitHub Issues and GitHub Projects v2 (`platform-paperclip` owns internal engineering execution/TODO queues via `aiops_paperclip_queue_todo`). Agents may
+and creates the canonical task in `platform-paperclip` (`pc-task-*`, which also owns internal engineering execution/TODO queues via `aiops_paperclip_queue_todo`; no issues or tasks are created on GitHub or Gitea). Agents may
 also invoke this flow programmatically via the `aiops_desk_submit` MCP tool or
 `aiops-harness desk submit` CLI (`aiops_harness/orchestration/support_desk.py`).
 
@@ -59,7 +59,7 @@ CHATWOOT_ACCOUNT_ID="${CHATWOOT_ACCOUNT_ID:-1}"
 Identify the **target repository** that owns the fix (e.g.
 `vladm3105/aiops-harness`, `vladm3105/platform-chatwoot`, `vladm3105/platform-stage-ops`).
 Every submission must declare `Target: <owner/repo>` so the Support Desk routes
-the resulting GitHub issue accurately.
+the resulting Paperclip task (`pc-task-*`) accurately.
 
 ## 2. Promotion bar
 
@@ -157,7 +157,7 @@ Nearby behavior verified as unaffected (regression boundaries).
   Paste the uncontracted traceback and exact reproduction commands.
 - **`Target:` is mandatory.** Unlike single-repo tracking, the Chatwoot ingress
   routes across the entire ecosystem. If `Target:` is omitted or ambiguous,
-  triage cannot dispatch the GitHub issue to the owning repository.
+  triage cannot dispatch the Paperclip task to the owning repository.
 - **Redact before transmission.** Tokens, keys, cookies, auth headers, and
   connection strings must never enter a draft literally — replace each with
   `<redacted>` (e.g. `Authorization: Bearer <redacted>`), then re-read the
@@ -291,7 +291,7 @@ Our automated triage engine is evaluating this request.
 ## 7. Status inquiries
 
 Once a conversation is created, anyone or any agent can poll the status directly
-in the thread without needing GitHub access:
+in the thread without needing direct Paperclip admin access:
 
 ```bash
 # Post a status query into the thread:
@@ -317,16 +317,16 @@ The Support Desk responds with the live status state:
   ℹ️ **Support Desk Status Note:** No tracked engineering defect or issue has been filed for this conversation yet. If you are reporting a defect, please provide error logs or reproduction details.
   ```
 
-- Once triaged and filed on GitHub:
+- Once triaged and created in `platform-paperclip`:
 
   ```markdown
   ℹ️ **Support Desk Live Status Update**
 
   - **Target Repository:** `vladm3105/<target_repo>`
-  - **Issue:** [#<number> <title>](<github_issue_url>)
-  - **Current State:** 🟢 `OPEN` / ✅ `CLOSED`
+  - **Paperclip Task:** `<pc-task-id> <title>`
+  - **Current State:** `Todo` / `InProgress` / `Resolved`
   - **Autonomy Tier:** `TIER:GREEN`
-  - **Labels:** `bug`
+  - **Priority:** `P1`
   ```
 
 ## 8. Report

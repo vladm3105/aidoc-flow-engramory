@@ -103,8 +103,13 @@ Where workflows integrate with Chatwoot, `aiops-agent-support` (Support Desk), `
   `EVENTS_PAPERCLIP` / `DESK_EVENTS`).
 - A verified human administrator or steward delivers authorization directly
   in-thread by posting `/approve` or `approve`, or via the Paperclip Control
-  Plane Web UI (`:13100` / `:3100`, Doc 06 S6/S7 human Separation-of-Duties gate
-  `approve_gate` with `approver_id != assignee_agent_id`).
+  Plane Web UI (`https://paperclip.int.aiops-flow.io`, Doc 06 S6/S7 human
+  Separation-of-Duties gate `approve_gate` with `approver_id != assignee_agent_id`).
+- **Agent-only shipping & Paperclip approval status:** All tasks are shipped by
+  the agent via `task autoship` (never instruct humans to manually run `task ship`).
+  When protected config warnings or elevated gates require human sign-off, the
+  agent moves the task to `BlockedOnApproval` via `aiops-harness paperclip request-approval <pc-task-id> --env stage`,
+  waits for human approval in Paperclip UI, and then executes `task autoship`.
 - The Support Desk Agent Bot (`aiops-agent-support`) verifies sender role
   credentials (`role: administrator` or `agent`), and `platform-temporal`
   (`ExecutePaperclipTaskWorkflow` / `DeskBridgeWorker`) validates SHA- and

@@ -1,3 +1,10 @@
+<!-- Optional PLAN-061 3-layer header metadata (mint with: aiops-harness identity mint --kind pl --repo <repo> --slug <slug> --json):
+> **entity_uid:** `<uuidv7>`
+> **short_id:** `pl-<8hex>`
+> **project_slug:** `<aiops|b-local>`
+> **sub_project:** `<sub-project-slug>`
+-->
+
 ## Claim ledger
 
 > Every load-bearing claim (file path, signature, field/key, event/enum value,
