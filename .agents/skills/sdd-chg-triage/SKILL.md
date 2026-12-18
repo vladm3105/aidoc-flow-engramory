@@ -16,10 +16,7 @@ closes, or rewrites history.
 
 ## 1. Fetch live, read the whole thread
 
-`gh issue view <N>` with state, labels, body, and every comment, oldest
-first. Corrections inside the thread supersede the body — triage the
-corrected claim and name what it superseded. Filed line numbers rot fast:
-treat them as hints, never facts.
+`aiops-harness paperclip get <pc-task-id> --json` (and `aiops_paperclip_list` / `aiops-harness paperclip list --json` for related tasks) with state, priority, description, and execution notices/comments, oldest first. No issues or tasks are queried or created on GitHub or Gitea. Corrections inside the notices/thread supersede the description — triage the corrected claim and name what it superseded. Filed line numbers rot fast: treat them as hints, never facts.
 
 ## 2. Verify each claim against the tree
 

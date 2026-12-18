@@ -12,22 +12,15 @@ enough context keeps going.
 
 ## 1. Read the repository declaration
 
-Identify the active task surface, handoff policy, remote persistence rules, and
-authorization for comments, commits, and pushes. Do not assume every repository
-uses GitHub issues or permits autonomous remote writes.
+Identify the active Paperclip (`platform-paperclip`, `pc-task-*`) task surface, handoff policy, remote persistence rules, and authorization for comments, commits, and pushes. Do not create or update issues or tasks on GitHub or Gitea.
 
 ## 2. Capture durable findings first
 
-Route each actionable defect or improvement through `submit-feedback-chatwoot` (`aiops-agent-support` / `aiops_desk_submit`) or `submit-feedback` (when direct GitHub tracker write access is authorized) before
-writing resume state. A task-scoped note dies when the task finishes and is not
-a durable defect tracker.
+Route each actionable defect or improvement through `submit-feedback` (`platform-paperclip`, `aiops_paperclip_submit` / `aiops_paperclip_queue_todo`) or `submit-feedback-chatwoot` (`aiops-agent-support` / `aiops_desk_submit`) before writing resume state. A task-scoped note dies when the task finishes and is not a durable defect tracker.
 
 ## 3. Record resumable task state
 
-Use the repository's declared in-progress work item (and if a Paperclip v0.4.2 task lease is active, record the `task_id` and `lease_epoch` or release the lock cleanly via `PaperclipLeaseGuard`). Prefer a comment on the
-active issue when GitHub is authorized; otherwise use its declared WIP or local
-handoff mechanism. Do not edit the session handoff unless the repository says it
-also owns mid-task state.
+Use the repository's declared in-progress Paperclip task (`pc-task-*`; if a Paperclip v0.5.0 task lease is active, record the `task_id` and `lease_epoch` or release the lock cleanly via `PaperclipLeaseGuard`). Prefer an execution notice (`aiops_paperclip_post_notice` / `aiops-harness paperclip post-notice <pc-task-id> --type raw`) on the active Paperclip task; otherwise use its declared WIP mechanism. Do not edit the session handoff unless the repository says it also owns mid-task state.
 
 The resume record contains:
 
@@ -44,8 +37,7 @@ The resume record contains:
 - Assumptions: <each unverified claim>
 ```
 
-When posting a GitHub comment, use `--body-file -` and read the comment back.
-Writing to an external tracker requires repository or user authorization.
+When posting a Paperclip notice, pass sanitized content via `aiops_paperclip_post_notice` or `aiops-harness paperclip post-notice <pc-task-id> --type raw -m "..."` and read back with `aiops-harness paperclip get <pc-task-id> --json`. Writing to an external tracker requires repository or user authorization.
 
 ## 4. Preserve the work
 
