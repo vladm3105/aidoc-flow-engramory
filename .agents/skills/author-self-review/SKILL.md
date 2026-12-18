@@ -52,6 +52,11 @@ To defeat author blindness, you MUST formulate and test at least **three concret
 - **Parser-discrepant characters:** Test strings containing `$`, `` ` ``, `"`, `'`, `&`, `\`, and newlines. Ensure shell expansions or injection cannot occur.
 - **Permissive overwrite vulnerability:** When generating or rewriting environment, token, or secret files, verify that pre-seeding an existing file with permissive mode (`0644` or `0666`) does NOT leave rewritten secrets exposed. Files must be installed or chmod'd to `0600` atomically.
 
+### Payload Category D: Caller-Controlled Enforcement & Policy Inputs
+
+- **Omitted or spoofed guard inputs:** On any endpoint or handler enforcing policy/security guards (protected-path quorum, irreversible DDL/IaC protection, revert-loop guards, CI verification), test adversarial payloads that omit `changed_paths` (`[]`), override `merged_commit_sha` / `head_sha` with an unrelated commit, set `is_revert_commit: false` on a revert commit, or assert `ci_passed: true` when forge CI failed or is pending.
+- **Verification:** Enforcement boundaries MUST derive or cross-check commit SHAs, changed paths, commit metadata, and CI status from authoritative server/forge state (task snapshot, Gitea PR/commit API, patch headers) rather than trusting caller payload fields. When authoritative verification fails, is missing, or is non-passing, the handler MUST fail closed immediately (e.g., HTTP `409 Conflict`) **before** any cached-approval lookup or LLM/judge call.
+
 ---
 
 ## 3. The 5-Lens Adversarial Audit Checklist

@@ -56,8 +56,60 @@ V2_SNIPPET_RE = re.compile(
 )
 # Standalone final-pass disposition declaration in v2 mode.
 DISPOSITION_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?\*\*Disposition:\*\*(.*)$", re.MULTILINE | re.IGNORECASE)
-SPLIT_TO_CHAIN_RE = re.compile(r"^SPLIT_TO_CHAIN\s*\(\s*(CHG-0*[1-9]\d*)\s*\)$", re.IGNORECASE)
+SPLIT_TO_CHAIN_RE = re.compile(
+    r"^SPLIT_TO_CHAIN\s*\(\s*(CHG-0*[1-9]\d*|CHG-cg-[0-9a-f]{8,32}|cg-[0-9a-f]{8,32})\s*\)$",
+    re.IGNORECASE,
+)
 ESCALATE_RE = re.compile(r"^ESCALATE$", re.IGNORECASE)
+_HEADER_UUID7_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_HEADER_PLAN_SHORT_ID_RE = re.compile(r"^pl-[0-9a-f]{6,32}$")
+_HEADER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_HEADER_META_LINE_RE = re.compile(
+    r"^(?:>\s*|[-*]\s*)?(?:\*\*)?(entity_uid|short_id|project_slug|sub_project)(?:\*\*)?\s*:\s*(?:\*\*)?(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_split_chg_id(raw: str) -> str:
+    """Normalize SPLIT_TO_CHAIN CHG identifier, preserving lowercase cg-<hex> for 3-layer IDs."""
+    cleaned = raw.strip()
+    low = cleaned.lower()
+    if low.startswith("chg-cg-"):
+        return f"CHG-{low[4:]}"
+    if low.startswith("cg-"):
+        return f"CHG-{low}"
+    return cleaned.upper()
+
+
+def _check_optional_three_layer_header(text: str) -> list[str]:
+    """Validate optional PLAN-061 3-layer metadata fields in plan preamble/frontmatter."""
+    preamble = re.split(r"^##\s+", _strip_fenced_blocks(text), maxsplit=1, flags=re.MULTILINE)[0]
+    preamble = re.sub(r"<!--.*?-->", "", preamble, flags=re.DOTALL)
+    errs: list[str] = []
+    for line in preamble.splitlines():
+        m = _HEADER_META_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        key = m.group(1).lower()
+        val = m.group(2).strip(" \t*`\"'")
+        if (
+            not val
+            or val.startswith("<")
+            or ("<" in val and ">" in val)
+            or val.lower() in {"n/a", "none", "pending", "-"}
+        ):
+            continue
+        if key == "entity_uid" and not _HEADER_UUID7_RE.fullmatch(val):
+            errs.append(f"plan header 'entity_uid' {val!r} is not a valid RFC 9562 UUIDv7")
+        elif key == "short_id" and not _HEADER_PLAN_SHORT_ID_RE.fullmatch(val):
+            errs.append(f"plan header 'short_id' {val!r} must match 'pl-<6..32 lowercase hex>'")
+        elif key in {"project_slug", "sub_project"} and not _HEADER_SLUG_RE.fullmatch(val):
+            errs.append(f"plan header '{key}' {val!r} must match lowercase slug ^[a-z0-9][a-z0-9-]*$")
+    return errs
+
 
 # Pre-CITATION_RE delimited absolute/drive/UNC rejection patterns.
 _PREFIX_DELIM = r"(?:^|[\s`\"'(<\[\{])"
@@ -351,9 +403,7 @@ def table_rows(body: str) -> list[tuple[str, list[str], bool]]:
                 t = nxt.strip()
                 if not t:
                     continue
-                if t.startswith("|") and _is_separator(
-                    [c.strip() for c in t.strip("|").split("|")]
-                ):
+                if t.startswith("|") and _is_separator([c.strip() for c in t.strip("|").split("|")]):
                     in_table = True
                     break
                 in_table = True
@@ -456,15 +506,10 @@ def check_ledger(
                 )
             cmd = citation.split(":", 1)[1].strip() if ":" in citation else ""
             if not cmd:
-                errs.append(
-                    f"ledger row {i}: PROBE without a command — write "
-                    f"'PROBE: <the command that settles it>'"
-                )
+                errs.append(f"ledger row {i}: PROBE without a command — write 'PROBE: <the command that settles it>'")
             auto_kind, sandbox_err = classify_probe_command(cmd)
             if declared_subtype == "link0" and cmd and auto_kind != "link0":
-                errs.append(
-                    f"ledger row {i}: PROBE[link0] command violates Link-0 read-only sandbox ({sandbox_err})"
-                )
+                errs.append(f"ledger row {i}: PROBE[link0] command violates Link-0 read-only sandbox ({sandbox_err})")
             resolved_kind = declared_subtype if declared_subtype in ("link0", "experiment") else auto_kind
             if "block" not in claim.lower():
                 errs.append(
@@ -500,9 +545,7 @@ def check_ledger(
             errs.append(f"ledger row {i}: UNVERIFIED or missing citation")
             continue
         if _has_absolute_citation(citation):
-            errs.append(
-                f"ledger row {i}: citation '{citation}' is absolute — cite paths relative to a root"
-            )
+            errs.append(f"ledger row {i}: citation '{citation}' is absolute — cite paths relative to a root")
             continue
         # Normalize relative Windows backslashes only after rejecting absolute/drive/UNC forms.
         citation_norm = citation.replace("\\", "/")
@@ -514,9 +557,7 @@ def check_ledger(
             continue
         rel, line = m.group(1), int(m.group(2))
         if _is_abs_token(rel):
-            errs.append(
-                f"ledger row {i}: citation '{rel}' is absolute — cite paths relative to a root"
-            )
+            errs.append(f"ledger row {i}: citation '{rel}' is absolute — cite paths relative to a root")
             continue
         target = _resolve(rel, roots)
         if target is None:
@@ -534,11 +575,7 @@ def check_ledger(
                     f"ledger row {i}: line {line} out of range for {rel} ({len(lines)} lines) and no symbol to anchor"
                 )
             continue
-        window = (
-            (chr(10)).join(lines[max(0, line - 1 - PROXIMITY) : line - 1 + PROXIMITY + 1])
-            if in_range
-            else ""
-        )
+        window = (chr(10)).join(lines[max(0, line - 1 - PROXIMITY) : line - 1 + PROXIMITY + 1]) if in_range else ""
         if symbol in window:
             continue
         hits = [n for n, ln in enumerate(lines, 1) if symbol in ln]
@@ -592,11 +629,7 @@ def _check_review_detail(body: str, *, is_v2: bool = False) -> tuple[list[str], 
             f"Review log has {len(passes)} Passes; v2 hard circuit breaker caps reviews at {_TASK_PASS_CAP_V2} passes max"
         )
 
-    marked = [
-        m
-        for m in passes
-        if re.search(r"(?<![\w-])(independent|fallback)\b", m.group(2), re.IGNORECASE)
-    ]
+    marked = [m for m in passes if re.search(r"(?<![\w-])(independent|fallback)\b", m.group(2), re.IGNORECASE)]
     meta["has_independent"] = bool(marked)
     if not marked:
         errs.append("Review log has no pass marked 'independent'")
@@ -632,7 +665,7 @@ def _check_review_detail(body: str, *, is_v2: bool = False) -> tuple[list[str], 
         rhs = dm.group(1).strip()
         m_split = SPLIT_TO_CHAIN_RE.fullmatch(rhs)
         if m_split:
-            split_ids.append(m_split.group(1).upper())
+            split_ids.append(_normalize_split_chg_id(m_split.group(1)))
         elif ESCALATE_RE.fullmatch(rhs):
             escalates += 1
         else:
@@ -641,7 +674,7 @@ def _check_review_detail(body: str, *, is_v2: bool = False) -> tuple[list[str], 
     if invalid_disps:
         errs.append(
             f"final Pass has invalid '**Disposition:**' value {invalid_disps[0]!r} — "
-            "expected 'SPLIT_TO_CHAIN (CHG-<N>)' or 'ESCALATE'"
+            "expected 'SPLIT_TO_CHAIN (CHG-<N>|CHG-cg-<hex>)' or 'ESCALATE'"
         )
     if len(disp_matches) > 1:
         errs.append("final Pass declares multiple '**Disposition:**' lines — only one is permitted")
@@ -746,9 +779,7 @@ def _parse_task_convergence_table(body: str) -> tuple[list[str], list[dict[str, 
 
     missing_cols = [col for col in _REQUIRED_CONVERGENCE_HEADERS if col not in norm_headers]
     if missing_cols:
-        return [
-            f"Task convergence table missing required column header(s): {', '.join(missing_cols)}"
-        ], []
+        return [f"Task convergence table missing required column header(s): {', '.join(missing_cols)}"], []
     if len(set(norm_headers)) != len(norm_headers):
         return ["Task convergence table contains duplicate column headers"], []
 
@@ -791,9 +822,7 @@ def check_task_convergence(
     stripped_text = _strip_fenced_blocks(text)
     conv_headings = re.findall(r"^##\s+(?:task convergence|task scores)\s*$", stripped_text, re.M | re.I)
     if len(conv_headings) > 1:
-        errs.append(
-            "duplicate '## Task convergence' / '## Task scores' section — only one may exist"
-        )
+        errs.append("duplicate '## Task convergence' / '## Task scores' section — only one may exist")
         return errs, None
     sec_body = secs.get("task convergence") if "task convergence" in secs else secs.get("task scores")
     if sec_body is None:
@@ -833,9 +862,7 @@ def check_task_convergence(
                 bad_num = True
                 continue
             if not math.isfinite(val) or val < 0.0 or val > 5.0:
-                errs.append(
-                    f"Task convergence '{tid}': {pkey.upper()} score {val} must be finite in [0.0, 5.0]"
-                )
+                errs.append(f"Task convergence '{tid}': {pkey.upper()} score {val} must be finite in [0.0, 5.0]")
                 bad_num = True
             pillar_vals.append(val)
 
@@ -853,9 +880,7 @@ def check_task_convergence(
         if not bad_num:
             expected_sum = sum(pillar_vals)
             if abs(total_val - expected_sum) > 0.05:
-                errs.append(
-                    f"Task convergence '{tid}': Total {total_val} does not equal P1..P4 sum {expected_sum:.2f}"
-                )
+                errs.append(f"Task convergence '{tid}': Total {total_val} does not equal P1..P4 sum {expected_sum:.2f}")
 
         status = row["status"].upper()
         if status not in _VALID_TASK_STATUSES:
@@ -868,9 +893,7 @@ def check_task_convergence(
         expected_body_sha = compute_markdown_task_sha256(tid, text)
         if status == "LOCKED":
             if not _HEX64_RE.fullmatch(sha) or sha == _ZERO_HEX64:
-                errs.append(
-                    f"Task convergence '{tid}': LOCKED task requires valid non-zero 64-hex lowercase SHA-256"
-                )
+                errs.append(f"Task convergence '{tid}': LOCKED task requires valid non-zero 64-hex lowercase SHA-256")
             elif expected_body_sha and sha != expected_body_sha:
                 errs.append(
                     f"Task convergence '{tid}': SHA-256 '{sha}' does not match body task digest '{expected_body_sha}' "
@@ -907,9 +930,7 @@ def check_task_convergence(
 
     # Terminal gate check: unless explicit valid SPLIT_TO_CHAIN (CHG-N) is active,
     # v2 requires zero-findings AND 100% LOCKED tasks (never bypassable via "green"/"no new findings").
-    non_locked = [
-        tid for tid, st in statuses if st != "LOCKED"
-    ]
+    non_locked = [tid for tid, st in statuses if st != "LOCKED"]
     if split_chg_id is None and non_locked:
         errs.append(
             f"v2 convergence incomplete: non-LOCKED task(s) {non_locked} require LOCKED status "
@@ -1031,8 +1052,7 @@ def check_scorecard(secs: dict[str, str]) -> list[str]:
                 idx
                 for idx in range(2, len(headers))
                 if not any(
-                    skip in norm_headers[idx]
-                    for skip in ("min bar", "minimum", "evaluation criteria", "core focus")
+                    skip in norm_headers[idx] for skip in ("min bar", "minimum", "evaluation criteria", "core focus")
                 )
             ]
             if not opt_indices:
@@ -1079,9 +1099,7 @@ def check_scorecard(secs: dict[str, str]) -> list[str]:
                     errs.append(f"Scorecard Pillar {p_idx + 1}: missing numeric score in selected option column")
                     continue
                 if score_val < 0.0 or score_val > max_w:
-                    errs.append(
-                        f"Scorecard Pillar {p_idx + 1}: score {score_val} out of range [0.0, {max_w}]"
-                    )
+                    errs.append(f"Scorecard Pillar {p_idx + 1}: score {score_val} out of range [0.0, {max_w}]")
                 if score_val < 0.5 * max_w:
                     errs.append(
                         f"Scorecard Pillar {p_idx + 1}: score {score_val} falls below 50% minimum floor ({0.5 * max_w})"
@@ -1093,9 +1111,7 @@ def check_scorecard(secs: dict[str, str]) -> list[str]:
                 errs.append("Scorecard TOTAL SCORE row: missing numeric score in selected option column")
                 continue
             if len(pillar_scores) == 5 and abs(total_val - sum(pillar_scores)) > 0.05:
-                errs.append(
-                    f"Scorecard TOTAL SCORE {total_val} does not equal 5-pillar sum {sum(pillar_scores):.2f}"
-                )
+                errs.append(f"Scorecard TOTAL SCORE {total_val} does not equal 5-pillar sum {sum(pillar_scores):.2f}")
             if total_val < 80.0:
                 errs.append(f"Scorecard selected option TOTAL SCORE {total_val} is below passing threshold 80.0")
 
@@ -1184,6 +1200,99 @@ def check_open_questions(secs: dict[str, str]) -> list[str]:
     return errs
 
 
+_HOTL_TIER_ENFORCEMENT_CUTOFF = "2026-12-11"
+_REVIEW_PASS_DATE_RE = re.compile(r"^###\s+Pass\s+\d+\s*-\s*(\d{4}-\d{2}-\d{2})\b", re.M | re.I)
+
+
+def _is_pre_hotl_cutoff_plan(secs: dict[str, str]) -> bool:
+    """Return True for historical plans whose latest dated review pass precedes HOTL tier enforcement."""
+    review_body = secs.get("review log", "")
+    dates = _REVIEW_PASS_DATE_RE.findall(_strip_fenced_blocks(review_body))
+    if not dates:
+        return False
+    return max(dates) < _HOTL_TIER_ENFORCEMENT_CUTOFF
+
+
+_PLANNED_TIER_COL_RE = re.compile(r"\b(?:autonomy[_\s-]*tier|risk[_\s-]*(?:tier|lane)|tier)\b", re.IGNORECASE)
+_PLANNED_STATUS_COL_RE = re.compile(r"\b(?:status|state|flow|type|role|disposition)\b", re.IGNORECASE)
+_TIER_CELL_EXEMPT_RE = re.compile(
+    r"(?:\b(?:hotfix|cancell?ed|superseded|legacy|runtime|never|not\s+red)\b|re-tier|escalat|->)",
+    re.IGNORECASE,
+)
+_STATUS_CELL_EXEMPT_RE = re.compile(
+    r"\b(?:hotfix|cancell?ed|superseded|legacy|archived|replaced)\b",
+    re.IGNORECASE,
+)
+_INLINE_EXEMPT_RE = re.compile(
+    r"(?:(?:yellow|green|red)\s*->\s*(?:red|yellow|green)|\b(?:never|not|no|zero)\b[^.;\n]{0,40}\bred\b|\b(?:hotfix|cancell?ed|superseded|legacy)\b)",
+    re.IGNORECASE,
+)
+_INLINE_RED_ASSIGN_RE = re.compile(
+    r"(?:autonomy_tier\s*[:=]\s*[\"'`]?red\b|(?:,\s*|\()\s*[\"'`]?red[\"'`]?\s*,\s*[\"'`]?(?:SDD2C|CODE2C|CODE2S|SEED2C|DIR2C)\b)",
+    re.IGNORECASE,
+)
+_INLINE_TASK_REF_RE = re.compile(
+    r"(?:\bpc-task-\d+\b|\btk-[0-9a-f]{6,32}\b|\b(?:AIOPS|BLOCAL)-\d+\b|\b[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b|Paperclip Task\s*:)",
+    re.IGNORECASE,
+)
+
+
+def check_planned_task_tiers(text: str, secs: dict[str, str]) -> list[str]:
+    """Validate that v2 planned tasks declare green/yellow initial tiers only (never upfront red)."""
+    errs: list[str] = []
+    # Include preamble before the first `## ` heading so top-level task summary tables are checked,
+    # while skipping claim ledger and review log sections.
+    preamble = re.split(r"^##\s+", _strip_fenced_blocks(text), maxsplit=1, flags=re.MULTILINE)[0]
+    named_bodies: list[tuple[str, str]] = [("preamble", preamble)]
+    for sec_name, body in secs.items():
+        if sec_name in {"claim ledger", "review log"}:
+            continue
+        named_bodies.append((sec_name, body))
+
+    for sec_name, body in named_bodies:
+        stripped_body = _strip_fenced_blocks(body)
+        for t_idx, (headers, data_rows, _) in enumerate(_extract_markdown_tables(stripped_body), 1):
+            norm_headers = [re.sub(r"[*_`]", "", h).strip() for h in headers]
+            tier_cols = [idx for idx, h in enumerate(norm_headers) if _PLANNED_TIER_COL_RE.search(h)]
+            if not tier_cols:
+                continue
+            status_cols = [idx for idx, h in enumerate(norm_headers) if _PLANNED_STATUS_COL_RE.search(h)]
+            for r_idx, row in enumerate(data_rows, 1):
+                if any(
+                    c_idx < len(row) and _STATUS_CELL_EXEMPT_RE.search(re.sub(r"[*_`~]", "", row[c_idx]))
+                    for c_idx in status_cols
+                ):
+                    continue
+                for c_idx in tier_cols:
+                    if c_idx >= len(row):
+                        continue
+                    cell_clean = re.sub(r"[*_`~]", "", row[c_idx]).strip()
+                    if _TIER_CELL_EXEMPT_RE.search(cell_clean):
+                        continue
+                    cell_lower = cell_clean.lower()
+                    if cell_lower == "red" or re.match(r"^red(?:[\s(/,-]|$)", cell_lower):
+                        errs.append(
+                            f"Planned task table in '{sec_name}' (table {t_idx} row {r_idx}) declares "
+                            f"upfront 'red' tier ({row[c_idx].strip()!r}); planned tasks must start in "
+                            "'green' or 'yellow' (reserve 'red' strictly for runtime escalations or HOTFIX)"
+                        )
+
+        for l_idx, line in enumerate(stripped_body.splitlines(), 1):
+            if "|" in line and line.lstrip().startswith("|"):
+                continue
+            if not _INLINE_TASK_REF_RE.search(line):
+                continue
+            if _INLINE_EXEMPT_RE.search(line):
+                continue
+            if _INLINE_RED_ASSIGN_RE.search(line):
+                errs.append(
+                    f"Planned task declaration in '{sec_name}' line {l_idx} assigns upfront 'red' tier; "
+                    "planned tasks must start in 'green' or 'yellow'"
+                )
+
+    return errs
+
+
 def check_plan(
     path: Path, extra_roots: list[Path], *, cli_v2: bool = False
 ) -> tuple[list[str], list[str], list[tuple[str, str, int, int]], dict[str, int | float | bool | None]]:
@@ -1205,15 +1314,12 @@ def check_plan(
         return [], warns, drifts, info  # not a gated v1 plan; skip
     info["gated"] = True
     roots = [repo_root(path), *extra_roots]
-    errs: list[str] = list(mode_errs)
+    errs: list[str] = list(mode_errs) + _check_optional_three_layer_header(text)
 
     stripped_text = _strip_fenced_blocks(text)
     for gated in ("claim ledger", "review log"):
         if len(re.findall(rf"^##\s+{gated}\s*$", stripped_text, re.M | re.I)) > 1:
-            errs.append(
-                f"duplicate '## {gated}' section — only one may exist; "
-                f"rows in the other copy are ignored"
-            )
+            errs.append(f"duplicate '## {gated}' section — only one may exist; rows in the other copy are ignored")
             info["dup_gated"] = True
 
     probe_details: list[dict[str, str]] = []
@@ -1228,11 +1334,8 @@ def check_plan(
         info["probes"] = len(probes)
         body_wo_ledger = stripped_text.replace(_strip_fenced_blocks(secs["claim ledger"]), "")
         defs = {
-            m.group(1).lower()
-            for m in re.finditer(r"^###\s+Phase\s+([A-Z]\b|\d+\b)", body_wo_ledger, re.M | re.I)
-        } | {
-            m.group(1).lower() for m in re.finditer(r"\*\*([A-Z]\d+[a-z]?)\b", body_wo_ledger, re.I)
-        }
+            m.group(1).lower() for m in re.finditer(r"^###\s+Phase\s+([A-Z]\b|\d+\b)", body_wo_ledger, re.M | re.I)
+        } | {m.group(1).lower() for m in re.finditer(r"\*\*([A-Z]\d+[a-z]?)\b", body_wo_ledger, re.I)}
         for row, blocked in probes:
             if not blocked:
                 continue
@@ -1285,6 +1388,12 @@ def check_plan(
         errs += conv_errs
         errs += check_scorecard(secs)
         errs += check_open_questions(secs)
+        tier_findings = check_planned_task_tiers(text, secs)
+        if tier_findings:
+            if _is_pre_hotl_cutoff_plan(secs):
+                warns += [f"legacy pre-{_HOTL_TIER_ENFORCEMENT_CUTOFF} plan: {msg}" for msg in tier_findings]
+            else:
+                errs += tier_findings
         info["plan_health_pct"] = health_pct
 
     return errs, warns, drifts, info
@@ -1327,7 +1436,12 @@ def apply_task_hashes(path: Path, *, update: bool = False) -> tuple[list[tuple[s
                     continue
             elif in_fence:
                 stripped = raw_ln.strip()
-                if stripped and stripped[0] == fence_char and len(stripped) >= fence_len and set(stripped) <= {fence_char}:
+                if (
+                    stripped
+                    and stripped[0] == fence_char
+                    and len(stripped) >= fence_len
+                    and set(stripped) <= {fence_char}
+                ):
                     in_fence = False
                     fence_char = ""
                     fence_len = 0
@@ -1415,8 +1529,7 @@ def do_init(path: Path, *, v2: bool = False) -> int:
     if v2:
         stripped = _strip_fenced_blocks(text)
         has_v2_dir = any(
-            (m := GATE_DIRECTIVE_RE.fullmatch(ln)) and m.group(1).lower() == "v2"
-            for ln in stripped.splitlines()
+            (m := GATE_DIRECTIVE_RE.fullmatch(ln)) and m.group(1).lower() == "v2" for ln in stripped.splitlines()
         )
         if not has_v2_dir:
             v1_replaced = False

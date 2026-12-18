@@ -38,7 +38,7 @@ trips CHG-L019: that change is SDD2C whether it feels small or not.
 
 In SDD-governed repos, Stage 0 classification feeds the remaining stages of the 4-Stage Pipeline:
 
-- **Stage 1 (`plans/PLAN-NNN_<slug>.md`):** Draft and independently review an upstream design plan (`verified-planning` + `check_plan.py`) before authoring `CHG` + `IPLAN` whenever the change involves architecture, trade-offs, or multi-file design. Skip `plans/` for trivial `C1` docs/typos or single-line fixes tracked directly via GitHub Issue + `C1 CHG` + scoped `IPLAN`. Never let `plans/PLAN-NNN_<slug>.md` substitute for `09_CHG` + `08_IPLAN`.
+- **Stage 1 (`plans/PLAN-NNN_<slug>.md`):** Draft and independently review an upstream design plan (`verified-planning` + `check_plan.py`) before authoring `CHG` + `IPLAN` whenever the change involves architecture, trade-offs, or multi-file design. Skip `plans/` for trivial `C1` docs/typos or single-line fixes tracked directly via Paperclip task (`pc-task-*`) + `C1 CHG` + scoped `IPLAN`. Never let `plans/PLAN-NNN_<slug>.md` substitute for `09_CHG` + `08_IPLAN`.
 - **Flow Boundary:** `DIR2C` is strictly `C1` for non-behavior, non-SDD-cascading changes and MUST NEVER bypass `SEED2C`/`SDD2C` when product behavior or `01_BRD..07_TDD` layers change. Normative edits inside `.aidoc/framework/framework/**` route via `GATE-SPEC` (`change_source: spec`, `>= C2`).
 
 ## 3. Hand off, don't author here
