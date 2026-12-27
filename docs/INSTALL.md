@@ -1,3 +1,18 @@
+---
+id: doc-engramory-install
+title: "Installing Engramory (dev tier)"
+kind: runbook
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "docker-compose.yml"
+  - "db/init/001_non_superuser_roles.sql"
+  - "db/init/002_dev_role_login.sh"
+last_verified: 2026-12-27
+---
+
 # Installing Engramory (dev tier)
 
 > **Scope:** single-tenant dev/pre-prod host (ADR-10 dev tier). Production
