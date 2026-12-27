@@ -46,7 +46,12 @@ from engramory.access.jwt_auth import (
     check_token_revocation_async,
     claims_to_actor_context,
 )
-from engramory.access.surface import AccessSurface, AuthzError, GovernedWriteRejected
+from engramory.access.surface import (
+    MAX_TOKEN_BUDGET,
+    AccessSurface,
+    AuthzError,
+    GovernedWriteRejected,
+)
 from engramory.core.memory_cache import (
     check_rate_limit,
     sse_channel_key,
@@ -187,7 +192,9 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 },
                 "token_budget": {
                     "type": "integer",
-                    "description": "Maximum tokens returned",
+                    "minimum": 1,
+                    "maximum": MAX_TOKEN_BUDGET,
+                    "description": f"Maximum tokens returned (clamped to 1..{MAX_TOKEN_BUDGET})",
                 },
                 "include_knowledge": {
                     "type": "boolean",
@@ -1244,7 +1251,10 @@ class McpServer:
                     query=arguments["query"],
                     k=_coerce_int(arguments.get("k"), 8, name="k"),
                     scope=arguments.get("scope", "agent"),
-                    token_budget=_coerce_int(raw_budget, 2000, name="token_budget"),
+                    token_budget=max(
+                        1,
+                        min(_coerce_int(raw_budget, 2000, name="token_budget"), MAX_TOKEN_BUDGET),
+                    ),
                     **extra_mem_kwargs,
                 )
                 formatted = [
@@ -2800,7 +2810,13 @@ class McpServer:
             from engramory.core.docs_tools import format_runbook_slice
 
             fmt = str(arguments.get("format", "json"))
-            token_budget = _coerce_int(arguments.get("token_budget"), 2000, name="token_budget")
+            token_budget = max(
+                1,
+                min(
+                    _coerce_int(arguments.get("token_budget"), 2000, name="token_budget"),
+                    MAX_TOKEN_BUDGET,
+                ),
+            )
             doc_id = arguments.get("doc_id")
             alert_id = arguments.get("alert_id")
             max_tier = arguments.get("max_tier")
@@ -3104,7 +3120,12 @@ DOCS_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "token_budget": {
                     "type": "integer",
                     "default": 2000,
-                    "description": "Maximum token budget for returned context",
+                    "minimum": 1,
+                    "maximum": MAX_TOKEN_BUDGET,
+                    "description": (
+                        "Maximum token budget for returned context "
+                        f"(clamped to 1..{MAX_TOKEN_BUDGET})"
+                    ),
                 },
                 "format": {
                     "type": "string",

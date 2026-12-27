@@ -1688,12 +1688,14 @@ class Repository:
         has_qv = query_vec is not None and len(query_vec) == 1536
         clean_q = query.strip() if query and query.strip() else None
         has_q = clean_q is not None
+        cand_k = min(max(int(k) * 10, 50), 1000)
         params: dict[str, Any] = {
             "tenant_id": tenant_id,
             "agent_id": agent_id,
             "project_id": project_id,
             "domain_id": domain_id,
             "k": k,
+            "cand_k": cand_k,
             "inc_agent": "agent" in levels,
             "inc_project": "project" in levels,
             "inc_domain": "domain" in levels,
@@ -1709,10 +1711,7 @@ class Repository:
             "include_quarantined": include_quarantined,
             "min_confidence": min_confidence,
         }
-        async with self._conn(tenant_id=tenant_id) as conn:
-            rows = await (
-                await conn.execute(
-                    """
+        _score_select = """
                     SELECT id, agent_id, project_id, domain_id, tenant_id, scope, type,
                            content_raw, summary, embedding_model, embedding_dims,
                            provenance, confidence, status, source_trust,
@@ -1775,7 +1774,8 @@ class Repository:
                                  END
                                )
                            )::double precision AS relevance_score
-                    FROM memories
+        """
+        _base_where = """
                     WHERE tenant_id = %(tenant_id)s
                       AND valid_to IS NULL
                       AND (
@@ -1806,13 +1806,6 @@ class Repository:
                           OR domain_id = %(domain_id)s
                       )
                       AND (
-                          NOT %(has_q)s
-                          OR %(has_qv)s
-                          OR ts_lex @@ websearch_to_tsquery('english', %(q_text)s)
-                          OR content_raw ILIKE %(q_like)s ESCAPE '\\'
-                          OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
-                      )
-                      AND (
                           (%(inc_agent)s AND scope = 'agent' AND agent_id = %(agent_id)s)
                           OR (
                               %(inc_project)s
@@ -1828,12 +1821,80 @@ class Repository:
                           )
                           OR (%(inc_space)s AND scope = 'space')
                       )
+        """
+        _candidate_cols = """
+                    SELECT id, agent_id, project_id, domain_id, tenant_id, scope, type,
+                           content_raw, summary, embedding_model, embedding_dims,
+                           provenance, confidence, status, source_trust,
+                           valid_from, valid_to, supersedes, embedding, ts_lex
+                    FROM memories
+        """
+        if has_qv:
+            # Split into HNSW vector candidate CTE (ordered strictly by cosine distance so pgvector
+            # uses idx_memories_embedding_hnsw) plus a bounded lexical fallback for unembedded rows.
+            # Composed from static module-local SQL clauses (_candidate_cols/_base_where/
+            # _score_select) so predicates and composite scoring share one source of truth.
+            sql = (
+                "WITH vec_candidates AS ("  # nosec B608  # reason: static SQL literals
+                + _candidate_cols
+                + _base_where
+                + (  # nosec B608  # reason: static SQL literals
+                    """
+                      AND embedding IS NOT NULL
+                    ORDER BY embedding <=> %(qv)s::vector ASC
+                    LIMIT %(cand_k)s
+                ),
+                lex_candidates AS (
+                """
+                )
+                + _candidate_cols
+                + _base_where
+                + (  # nosec B608  # reason: static SQL literals
+                    """
+                      AND embedding IS NULL
+                      AND (
+                          NOT %(has_q)s
+                          OR ts_lex @@ websearch_to_tsquery('english', %(q_text)s)
+                          OR content_raw ILIKE %(q_like)s ESCAPE '\\'
+                          OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
+                      )
+                    ORDER BY valid_from DESC
+                    LIMIT %(cand_k)s
+                ),
+                candidates AS (
+                    SELECT * FROM vec_candidates
+                    UNION ALL
+                    SELECT * FROM lex_candidates
+                )
+                """
+                )
+                + _score_select
+                + """
+                FROM candidates
+                ORDER BY relevance_score DESC, valid_from DESC
+                LIMIT %(k)s
+                """
+            )
+        else:
+            sql = (
+                _score_select
+                + """
+                    FROM memories
+                """
+                + _base_where
+                + """
+                      AND (
+                          NOT %(has_q)s
+                          OR ts_lex @@ websearch_to_tsquery('english', %(q_text)s)
+                          OR content_raw ILIKE %(q_like)s ESCAPE '\\'
+                          OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
+                      )
                     ORDER BY relevance_score DESC, valid_from DESC
                     LIMIT %(k)s
-                    """,
-                    params,
-                )
-            ).fetchall()
+                """
+            )
+        async with self._conn(tenant_id=tenant_id) as conn:
+            rows = await (await conn.execute(sql, params)).fetchall()
             scored: list[tuple[Memory, float]] = []
             for row in rows:
                 mem = _hydrate_memory(row)

@@ -1,3 +1,18 @@
+---
+id: doc-engramory-install
+title: "Installing Engramory (dev tier)"
+kind: runbook
+domain: aidoc-flow-engramory
+namespace: ns:platform
+status: active
+autonomy_tier: green
+watched_paths:
+  - "docker-compose.yml"
+  - "db/init/001_non_superuser_roles.sql"
+  - "db/init/002_dev_role_login.sh"
+last_verified: 2026-12-27
+---
+
 # Installing Engramory (dev tier)
 
 > **Scope:** single-tenant dev/pre-prod host (ADR-10 dev tier). Production
@@ -30,13 +45,30 @@ make migrate   # applies db/migrations/*.sql in order
 
 Credentials default to `engramory` / `change_me` / db `engramory`
 (override via `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` in `.env`).
+Admin/superuser credentials are reserved strictly for schema initialization and
+migrations; runtime `mcp` and `worker` services connect with non-superuser
+`engramory_app` / `engramory_worker` roles (`NOSUPERUSER`, `NOBYPASSRLS`)
+bootstrapped by `db/init/001_non_superuser_roles.sql` and migration `0011`.
+In local dev, `db/init/002_dev_role_login.sh` automatically grants `LOGIN` and
+sets passwords from `ENGRAMORY_APP_DB_PASSWORD` / `ENGRAMORY_WORKER_DB_PASSWORD`.
+On Stage, provision `LOGIN` passwords via OpenBao-backed operator provisioning:
+
+```sql
+ALTER ROLE engramory_app WITH LOGIN PASSWORD '<from-openbao>';
+ALTER ROLE engramory_worker WITH LOGIN PASSWORD '<from-openbao>';
+```
 
 ## 2. Install the CLI
 
 ```bash
 pip install -e .
+# Optional: deep layout/table extraction via Docling (not bundled in the slim runtime image)
+# pip install -e '.[extraction]'   # or: uv sync --extra extraction
 engramory --help
 ```
+
+Without `--extra extraction`, `SmartExtractionRouter` falls back automatically to
+native Markdown/text/PDF/HTML extractors so the default Docker runtime stays minimal.
 
 `python -m engramory` is an exact alias when the entry point is not on PATH.
 
