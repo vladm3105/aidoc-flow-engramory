@@ -669,6 +669,8 @@ class AccessSurface:
                 if memory.id is None:
                     raise RuntimeError("hydrated memory missing id")
                 prov = thaw_mapping(memory.provenance)
+                if budget is not None and _hit_token_count(memory.summary, prov) > budget:
+                    continue
                 if expand_graph:
                     related_ids: list[str] = []
                     for anchor_id in (memory.id, *_extract_provenance_anchor_ids(prov)):

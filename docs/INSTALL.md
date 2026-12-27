@@ -34,6 +34,14 @@ Admin/superuser credentials are reserved strictly for schema initialization and
 migrations; runtime `mcp` and `worker` services connect with non-superuser
 `engramory_app` / `engramory_worker` roles (`NOSUPERUSER`, `NOBYPASSRLS`)
 bootstrapped by `db/init/001_non_superuser_roles.sql` and migration `0011`.
+In local dev, `db/init/002_dev_role_login.sh` automatically grants `LOGIN` and
+sets passwords from `ENGRAMORY_APP_DB_PASSWORD` / `ENGRAMORY_WORKER_DB_PASSWORD`.
+On Stage, provision `LOGIN` passwords via OpenBao-backed operator provisioning:
+
+```sql
+ALTER ROLE engramory_app WITH LOGIN PASSWORD '<from-openbao>';
+ALTER ROLE engramory_worker WITH LOGIN PASSWORD '<from-openbao>';
+```
 
 ## 2. Install the CLI
 

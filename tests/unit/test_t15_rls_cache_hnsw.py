@@ -268,15 +268,33 @@ async def test_non_superuser_roles_cross_tenant_rls_negative(
     )
     assert mem_a
 
-    # Negative: tenant_b via engramory_app cannot see tenant_a rows
-    repo_b = Repository(pg_app_dsn)
-    leaked = await repo_b.get_memories_scored(
-        tenant_id=tenant_b,
-        agent_id="agent-a",
-        scopes=("agent", "project", "domain", "space"),
-        query="alpha confidential",
-    )
-    assert leaked == []
+    # Negative & positive RLS controls directly over pg_app_dsn (independent of SQL WHERE tenant_id)
+    async with await psycopg.AsyncConnection.connect(pg_app_dsn) as app_conn:
+        # Unset app.tenant_id -> 0 rows visible
+        unset_cnt = await (
+            await app_conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE tenant_id = %s", (tenant_a,)
+            )
+        ).fetchone()
+        assert unset_cnt is not None and unset_cnt[0] == 0
+
+        # app.tenant_id = tenant_b -> 0 rows from tenant_a visible
+        await app_conn.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant_b,))
+        cross_cnt = await (
+            await app_conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE tenant_id = %s", (tenant_a,)
+            )
+        ).fetchone()
+        assert cross_cnt is not None and cross_cnt[0] == 0
+
+        # Positive control: app.tenant_id = tenant_a -> exactly 1 row visible
+        await app_conn.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant_a,))
+        own_cnt = await (
+            await app_conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE tenant_id = %s", (tenant_a,)
+            )
+        ).fetchone()
+        assert own_cnt is not None and own_cnt[0] == 1
 
     # Negative: engramory_worker WITHOUT app.worker_sweep='on' cannot see tenant_a rows
     async with await psycopg.AsyncConnection.connect(pg_worker_dsn) as w_conn:
@@ -285,3 +303,59 @@ async def test_non_superuser_roles_cross_tenant_rls_negative(
             await w_conn.execute("SELECT COUNT(*) FROM memories WHERE tenant_id = %s", (tenant_a,))
         ).fetchone()
         assert cnt is not None and cnt[0] == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_get_memories_scored_hnsw_cte_merges_embedded_and_unembedded(
+    pg_app_dsn: str,
+) -> None:
+    tenant_id = f"t-hnsw-{uuid.uuid4().hex[:8]}"
+    repo = Repository(pg_app_dsn)
+    qv = [0.01] * 1536
+
+    emb_id = await repo.upsert_memory(
+        Memory(
+            agent_id="agent-h",
+            project_id="proj-h",
+            tenant_id=tenant_id,
+            scope="agent",
+            content_raw="hybrid vector candidate alpha",
+            summary="hybrid vector candidate alpha",
+            type="semantic",
+            embedding_model="test-embed",
+            embedding_dims=1536,
+            provenance={"episode_ids": ["ep-emb"]},
+        ),
+        embedding=qv,
+    )
+    lex_id = await repo.upsert_memory(
+        Memory(
+            agent_id="agent-h",
+            project_id="proj-h",
+            tenant_id=tenant_id,
+            scope="agent",
+            content_raw="hybrid lexical fallback alpha",
+            summary="hybrid lexical fallback alpha",
+            type="semantic",
+            embedding_model="test-embed",
+            embedding_dims=1536,
+            provenance={"episode_ids": ["ep-lex"]},
+        ),
+        embedding=None,
+    )
+
+    scored = await repo.get_memories_scored(
+        tenant_id=tenant_id,
+        agent_id="agent-h",
+        scopes=("agent",),
+        k=10,
+        query="hybrid alpha",
+        query_vec=qv,
+    )
+    ids = [m.id for m, _ in scored]
+    assert emb_id in ids
+    assert lex_id in ids
+    # Embedded exact-match row should rank strictly above unembedded lexical fallback.
+    score_by_id = {m.id: s for m, s in scored}
+    assert score_by_id[emb_id] > score_by_id[lex_id]

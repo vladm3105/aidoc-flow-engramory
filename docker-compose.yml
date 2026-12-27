@@ -11,6 +11,10 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-engramory}
       POSTGRES_USER: ${POSTGRES_USER:-engramory}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-local-pg}
+      ENGRAMORY_APP_DB_USER: ${ENGRAMORY_APP_DB_USER:-engramory_app}
+      ENGRAMORY_APP_DB_PASSWORD: ${ENGRAMORY_APP_DB_PASSWORD:-dev-local-app}
+      ENGRAMORY_WORKER_DB_USER: ${ENGRAMORY_WORKER_DB_USER:-engramory_worker}
+      ENGRAMORY_WORKER_DB_PASSWORD: ${ENGRAMORY_WORKER_DB_PASSWORD:-dev-local-worker}
     # Bound to loopback 127.0.0.1; override host port via POSTGRES_HOST_PORT in .env.
     ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"]
     volumes:
