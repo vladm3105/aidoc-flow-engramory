@@ -1,0 +1,4 @@
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-31
+reason = "Transitive via optional extraction extra docling[standard] -> pillow 13.0.0 (CVSS 5.7, no upstream fix beyond 13.0.0); platform-engramory does not use PIL.ImageMath."
