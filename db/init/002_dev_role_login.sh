@@ -5,8 +5,8 @@
 # Zero hardcoded passwords in SQL; uses psql :'var' quoting to avoid SQL injection.
 set -euo pipefail
 
-APP_ROLE="${ENGRAMORY_APP_DB_USER:-engramory_app}"
-WORKER_ROLE="${ENGRAMORY_WORKER_DB_USER:-engramory_worker}"
+APP_ROLE="engramory_app"
+WORKER_ROLE="engramory_worker"
 
 if [ -n "${ENGRAMORY_APP_DB_PASSWORD:-}" ]; then
   psql -v ON_ERROR_STOP=1 \
