@@ -1688,12 +1688,14 @@ class Repository:
         has_qv = query_vec is not None and len(query_vec) == 1536
         clean_q = query.strip() if query and query.strip() else None
         has_q = clean_q is not None
+        cand_k = min(max(int(k) * 10, 50), 1000)
         params: dict[str, Any] = {
             "tenant_id": tenant_id,
             "agent_id": agent_id,
             "project_id": project_id,
             "domain_id": domain_id,
             "k": k,
+            "cand_k": cand_k,
             "inc_agent": "agent" in levels,
             "inc_project": "project" in levels,
             "inc_domain": "domain" in levels,
@@ -1709,10 +1711,7 @@ class Repository:
             "include_quarantined": include_quarantined,
             "min_confidence": min_confidence,
         }
-        async with self._conn(tenant_id=tenant_id) as conn:
-            rows = await (
-                await conn.execute(
-                    """
+        _score_select = """
                     SELECT id, agent_id, project_id, domain_id, tenant_id, scope, type,
                            content_raw, summary, embedding_model, embedding_dims,
                            provenance, confidence, status, source_trust,
@@ -1775,7 +1774,8 @@ class Repository:
                                  END
                                )
                            )::double precision AS relevance_score
-                    FROM memories
+        """
+        _base_where = """
                     WHERE tenant_id = %(tenant_id)s
                       AND valid_to IS NULL
                       AND (
@@ -1806,11 +1806,61 @@ class Repository:
                           OR domain_id = %(domain_id)s
                       )
                       AND (
-                          NOT %(has_q)s
-                          OR %(has_qv)s
-                          OR ts_lex @@ websearch_to_tsquery('english', %(q_text)s)
-                          OR content_raw ILIKE %(q_like)s ESCAPE '\\'
-                          OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
+                          (%(inc_agent)s AND scope = 'agent' AND agent_id = %(agent_id)s)
+                          OR (
+                              %(inc_project)s
+                              AND scope = 'project'
+                              AND project_id IS NOT NULL
+                              AND project_id = %(project_id)s
+                          )
+                          OR (
+                              %(inc_domain)s
+                              AND scope = 'domain'
+                              AND domain_id IS NOT NULL
+                              AND domain_id = %(domain_id)s
+                          )
+                          OR (%(inc_space)s AND scope = 'space')
+                      )
+        """
+        if has_qv:
+            # Split into HNSW vector candidate CTE (ordered strictly by cosine distance so pgvector
+            # uses idx_memories_embedding_hnsw) plus a bounded lexical fallback for unembedded rows.
+            sql = """
+                WITH vec_candidates AS (
+                    SELECT id, agent_id, project_id, domain_id, tenant_id, scope, type,
+                           content_raw, summary, embedding_model, embedding_dims,
+                           provenance, confidence, status, source_trust,
+                           valid_from, valid_to, supersedes, embedding, ts_lex
+                    FROM memories
+                    WHERE tenant_id = %(tenant_id)s
+                      AND valid_to IS NULL
+                      AND embedding IS NOT NULL
+                      AND (
+                          status = 'active'
+                          OR (%(include_quarantined)s AND status = 'quarantined')
+                      )
+                      AND (
+                          %(memory_types)s::text[] IS NULL
+                          OR type = ANY(%(memory_types)s::text[])
+                      )
+                      AND (
+                          %(min_confidence)s::double precision IS NULL
+                          OR confidence >= %(min_confidence)s
+                      )
+                      AND (
+                          %(brain_variant)s::text IS NULL
+                          OR coalesce(provenance->>'brain_variant', 'default') = %(brain_variant)s
+                      )
+                      AND (
+                          %(specialization)s::text IS NULL
+                          OR coalesce(
+                              provenance->'specializations', '[]'::jsonb
+                          ) ? %(specialization)s
+                      )
+                      AND (
+                          %(domain_id)s::text IS NULL
+                          OR scope = 'space'
+                          OR domain_id = %(domain_id)s
                       )
                       AND (
                           (%(inc_agent)s AND scope = 'agent' AND agent_id = %(agent_id)s)
@@ -1828,12 +1878,161 @@ class Repository:
                           )
                           OR (%(inc_space)s AND scope = 'space')
                       )
+                    ORDER BY embedding <=> %(qv)s::vector ASC
+                    LIMIT %(cand_k)s
+                ),
+                lex_candidates AS (
+                    SELECT id, agent_id, project_id, domain_id, tenant_id, scope, type,
+                           content_raw, summary, embedding_model, embedding_dims,
+                           provenance, confidence, status, source_trust,
+                           valid_from, valid_to, supersedes, embedding, ts_lex
+                    FROM memories
+                    WHERE tenant_id = %(tenant_id)s
+                      AND valid_to IS NULL
+                      AND embedding IS NULL
+                      AND (
+                          status = 'active'
+                          OR (%(include_quarantined)s AND status = 'quarantined')
+                      )
+                      AND (
+                          %(memory_types)s::text[] IS NULL
+                          OR type = ANY(%(memory_types)s::text[])
+                      )
+                      AND (
+                          %(min_confidence)s::double precision IS NULL
+                          OR confidence >= %(min_confidence)s
+                      )
+                      AND (
+                          %(brain_variant)s::text IS NULL
+                          OR coalesce(provenance->>'brain_variant', 'default') = %(brain_variant)s
+                      )
+                      AND (
+                          %(specialization)s::text IS NULL
+                          OR coalesce(
+                              provenance->'specializations', '[]'::jsonb
+                          ) ? %(specialization)s
+                      )
+                      AND (
+                          %(domain_id)s::text IS NULL
+                          OR scope = 'space'
+                          OR domain_id = %(domain_id)s
+                      )
+                      AND (
+                          (%(inc_agent)s AND scope = 'agent' AND agent_id = %(agent_id)s)
+                          OR (
+                              %(inc_project)s
+                              AND scope = 'project'
+                              AND project_id IS NOT NULL
+                              AND project_id = %(project_id)s
+                          )
+                          OR (
+                              %(inc_domain)s
+                              AND scope = 'domain'
+                              AND domain_id IS NOT NULL
+                              AND domain_id = %(domain_id)s
+                          )
+                          OR (%(inc_space)s AND scope = 'space')
+                      )
+                      AND (
+                          NOT %(has_q)s
+                          OR ts_lex @@ websearch_to_tsquery('english', %(q_text)s)
+                          OR content_raw ILIKE %(q_like)s ESCAPE '\\'
+                          OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
+                      )
+                    ORDER BY valid_from DESC
+                    LIMIT %(cand_k)s
+                ),
+                candidates AS (
+                    SELECT * FROM vec_candidates
+                    UNION ALL
+                    SELECT * FROM lex_candidates
+                )
+                SELECT id, agent_id, project_id, domain_id, tenant_id, scope, type,
+                       content_raw, summary, embedding_model, embedding_dims,
+                       provenance, confidence, status, source_trust,
+                       valid_from, valid_to, supersedes,
+                       (
+                         CASE
+                           WHEN %(qv)s::text IS NOT NULL AND embedding IS NOT NULL
+                             THEN (1.0 / (1.0 + GREATEST(0.0, (embedding <=> %(qv)s::vector))))
+                           ELSE 0.0
+                         END
+                         + CASE
+                             WHEN %(q_text)s::text IS NOT NULL THEN (
+                               LEAST(
+                                   1.0,
+                                   ts_rank_cd(
+                                       COALESCE(ts_lex, to_tsvector('english', '')),
+                                       websearch_to_tsquery('english', %(q_text)s)
+                                   )
+                               )
+                               + CASE
+                                   WHEN (
+                                       content_raw ILIKE %(q_like)s ESCAPE '\\'
+                                       OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
+                                   )
+                                     THEN 0.25
+                                   ELSE 0.0
+                                 END
+                             )
+                             ELSE 0.0
+                           END
+                         + (0.15 * LEAST(1.0, GREATEST(0.0, COALESCE(confidence, 0.5))))
+                         + (
+                             CASE source_trust
+                               WHEN 'human' THEN 0.12
+                               WHEN 'tool' THEN 0.06
+                               ELSE 0.0
+                             END
+                           )
+                         + (
+                             CASE type
+                               WHEN 'episodic' THEN
+                                 0.10 * EXP(
+                                     -GREATEST(
+                                         0.0,
+                                         EXTRACT(
+                                             EPOCH FROM (now() - COALESCE(valid_from, now()))
+                                         ) / 86400.0
+                                     ) / 14.0
+                                 )
+                               ELSE
+                                 0.10 * EXP(
+                                     -GREATEST(
+                                         0.0,
+                                         EXTRACT(
+                                             EPOCH FROM (now() - COALESCE(valid_from, now()))
+                                         ) / 86400.0
+                                     ) / 365.0
+                                 )
+                                 + 0.05 * LEAST(1.0, GREATEST(0.0, COALESCE(confidence, 0.5)))
+                             END
+                           )
+                       )::double precision AS relevance_score
+                FROM candidates
+                ORDER BY relevance_score DESC, valid_from DESC
+                LIMIT %(k)s
+            """
+        else:
+            sql = (
+                _score_select
+                + """
+                    FROM memories
+                """
+                + _base_where
+                + """
+                      AND (
+                          NOT %(has_q)s
+                          OR ts_lex @@ websearch_to_tsquery('english', %(q_text)s)
+                          OR content_raw ILIKE %(q_like)s ESCAPE '\\'
+                          OR coalesce(summary, '') ILIKE %(q_like)s ESCAPE '\\'
+                      )
                     ORDER BY relevance_score DESC, valid_from DESC
                     LIMIT %(k)s
-                    """,
-                    params,
-                )
-            ).fetchall()
+                """
+            )
+        async with self._conn(tenant_id=tenant_id) as conn:
+            rows = await (await conn.execute(sql, params)).fetchall()
             scored: list[tuple[Memory, float]] = []
             for row in rows:
                 mem = _hydrate_memory(row)

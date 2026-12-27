@@ -9,7 +9,7 @@ autonomy_tier: green
 watched_paths:
   - "src/engramory/cli.py"
   - "src/engramory/access/surface.py"
-last_verified: 2026-12-16
+last_verified: 2026-12-27
 ---
 
 # Agent Quickstart — remember and retrieve your first memory

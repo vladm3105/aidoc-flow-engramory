@@ -12,7 +12,7 @@ watched_paths:
   - "src/engramory/ports/vector.py"
   - "src/engramory/access/surface.py"
   - "db/migrations/0001_init_memory.sql"
-last_verified: "2026-12-08"
+last_verified: "2026-12-27"
 ---
 
 # Engramory — Target Architecture

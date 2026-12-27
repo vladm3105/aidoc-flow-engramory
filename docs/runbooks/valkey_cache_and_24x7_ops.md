@@ -44,7 +44,7 @@ watched_paths:
   - "src/engramory/workers/runner.py"
   - "db/migrations/0014_episode_index_and_usage_stats.sql"
   - "db/migrations/0015_retention_and_audit_hygiene.sql"
-last_verified: 2026-12-16
+last_verified: 2026-12-27
 review_ttl_days: 90
 ---
 
@@ -62,7 +62,7 @@ Engramory pairs canonical PostgreSQL 18 storage (`ADR-01`) with `ValkeyCacheAdap
 
 `ValkeyCacheAdapter` degrades fail-open on transport errors, immediately falling back to PostgreSQL, LiteLLM, and process-local rate windows. To force Valkey off across replicas via Stage EaC (`platform-stage-ops`):
 
-1. Clear `ENGRAMORY_CACHE_URL=""` in runtime configuration (`src/engramory/adapters/factory.py` skips `ValkeyCacheAdapter` construction whenever `ENGRAMORY_CACHE_URL` is blank or unset).
+1. Clear `ENGRAMORY_CACHE_URL=""` in runtime configuration (`compose.platform.yaml` wires `ENGRAMORY_CACHE_URL=${ENGRAMORY_CACHE_URL:-}` for both `mcp` and `worker`, and `src/engramory/adapters/factory.py` skips `ValkeyCacheAdapter` construction whenever it is blank or unset).
 2. Restart `engramory-mcp` (`http://127.0.0.1:8005/health`) and `engramory-worker` via Stage cutover.
 3. **Implementation note:** Early `PLAN-027` design notes referenced `ENGRAMORY_CACHE_ENABLED=false`; the shipped code keys strictly off `ENGRAMORY_CACHE_URL`.
 

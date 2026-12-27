@@ -30,13 +30,22 @@ make migrate   # applies db/migrations/*.sql in order
 
 Credentials default to `engramory` / `change_me` / db `engramory`
 (override via `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` in `.env`).
+Admin/superuser credentials are reserved strictly for schema initialization and
+migrations; runtime `mcp` and `worker` services connect with non-superuser
+`engramory_app` / `engramory_worker` roles (`NOSUPERUSER`, `NOBYPASSRLS`)
+bootstrapped by `db/init/001_non_superuser_roles.sql` and migration `0011`.
 
 ## 2. Install the CLI
 
 ```bash
 pip install -e .
+# Optional: deep layout/table extraction via Docling (not bundled in the slim runtime image)
+# pip install -e '.[extraction]'   # or: uv sync --extra extraction
 engramory --help
 ```
+
+Without `--extra extraction`, `SmartExtractionRouter` falls back automatically to
+native Markdown/text/PDF/HTML extractors so the default Docker runtime stays minimal.
 
 `python -m engramory` is an exact alias when the entry point is not on PATH.
 

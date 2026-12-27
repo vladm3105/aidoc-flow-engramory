@@ -10,7 +10,7 @@ watched_paths:
   - "src/engramory/access/surface.py"
   - "src/engramory/core/memory_cache.py"
   - "src/engramory/core/repository.py"
-last_verified: 2026-12-16
+last_verified: 2026-12-27
 ---
 
 # Data Flow, Lifecycle & Graph Retrieval Architecture
