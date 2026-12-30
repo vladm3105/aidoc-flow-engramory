@@ -10,7 +10,7 @@ watched_paths:
   - "src/engramory/core/otel.py"
   - "src/engramory/mcp/server.py"
   - "src/engramory/workers/runner.py"
-last_verified: "2026-12-06"
+last_verified: "2026-12-27"
 ---
 
 # Engramory Observability & Coroot Integration Guide

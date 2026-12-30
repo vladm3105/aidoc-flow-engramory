@@ -36,6 +36,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from engramory.access.authz import (
@@ -99,8 +100,9 @@ from engramory.ports import CachePort, EventsPort, GraphPort, LLMPort, StoragePo
 
 logger = logging.getLogger(__name__)
 
-# PRD.01.perf.context_token_budget — the default cap on injected context.
+# PRD.01.perf.context_token_budget — the default and hard upper cap on injected context.
 DEFAULT_TOKEN_BUDGET = 2000
+MAX_TOKEN_BUDGET = 16000
 # Surface-level bounds (availability): callers cannot turn one tool call into
 # an unbounded amount of store work.
 MAX_K = 100
@@ -138,6 +140,107 @@ _PAPERCLIP_VERDICT_KEYS = frozenset(
 # level the caller holds — never a level the caller was not granted.
 _LADDER = ("agent", "project", "domain", "space")
 
+_CANONICAL_VIRTUAL_PROJECTS: frozenset[str] = frozenset(
+    {"platform-core", "aiops", "b-local", "security"}
+)
+_DEFAULT_GITEA_OWNER_PREFIX = "vladm3105/"
+
+# Pure-Python static map mirroring aiops-harness/registry/projects.yaml (v3.0.0)
+# plus explicit short/legacy-namespace aliases (paperclip, beelocal).
+# Zero runtime dependency on aiops-harness.
+LEGACY_PROJECT_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        # platform-core
+        "agents-skills-config": "platform-core",
+        "aidoc-context-tools": "platform-core",
+        "aidoc-flow-engramory": "platform-core",
+        "aidoc-framework": "platform-core",
+        "aidoc-hybrid-ci": "platform-core",
+        "aidoc-observability-monitoring": "platform-core",
+        "litellm-laya": "platform-core",
+        "paperclip": "platform-core",
+        "platform-activepieces": "platform-core",
+        "platform-backup-dr": "platform-core",
+        "platform-chatwoot": "platform-core",
+        "platform-dagger": "platform-core",
+        "platform-data": "platform-core",
+        "platform-data-contracts": "platform-core",
+        "platform-databases": "platform-core",
+        "platform-docs": "platform-core",
+        "platform-edge-gateway": "platform-core",
+        "platform-engramory": "platform-core",
+        "platform-holmesgpt": "platform-core",
+        "platform-identity": "platform-core",
+        "platform-inspect-ai": "platform-core",
+        "platform-kaneo": "platform-core",
+        "platform-kestra": "platform-core",
+        "platform-litellm-laya": "platform-core",
+        "platform-nats": "platform-core",
+        "platform-observability-monitoring": "platform-core",
+        "platform-openbao": "platform-core",
+        "platform-paperclip": "platform-core",
+        "platform-stage-ops": "platform-core",
+        "platform-superset": "platform-core",
+        "platform-technology-stack": "platform-core",
+        "platform-temporal": "platform-core",
+        "platform-updatecli": "platform-core",
+        "unified-test-suite": "platform-core",
+        # aiops
+        "aidoc-flow-interlog": "aiops",
+        "aidoc-flow-iplan-standard": "aiops",
+        "aidoc-flow-iplanic": "aiops",
+        "aidoc-flow-langgraph": "aiops",
+        "aidoc-flow-logging": "aiops",
+        "aidoc-flow-support-desk": "aiops",
+        "aidoc-iplan-runner": "aiops",
+        "aiops-agent-dev": "aiops",
+        "aiops-agent-pm": "aiops",
+        "aiops-agent-support": "aiops",
+        "aiops-assistant": "aiops",
+        "aiops-developer": "aiops",
+        "aiops-edge-runner": "aiops",
+        "aiops-flow": "aiops",
+        "aiops-harness": "aiops",
+        "aiops-pm": "aiops",
+        "aiops-saas-stewards": "aiops",
+        "aiops-synchora": "aiops",
+        "aiops-voice-gateway": "aiops",
+        # b-local
+        "b-local-agent": "b-local",
+        "b-local-core": "b-local",
+        "b-local-docs": "b-local",
+        "b-local-privy": "b-local",
+        "b-local-telegram-ui": "b-local",
+        "b_local-website": "b-local",
+        "beelocal": "b-local",
+        # security
+        "platform-security": "security",
+    }
+)
+
+
+def normalize_project_alias(project_id: str | None) -> str | None:
+    """Soft-normalize known repo/service aliases to canonical Virtual Project slugs.
+
+    Unknown, non-repo, customer, demo, and PLAN-024 virtual-employee identifiers
+    are returned verbatim without raising. ``None`` and empty/whitespace strings
+    are returned unchanged.
+    """
+    if project_id is None:
+        return None
+    stripped = project_id.strip()
+    if not stripped:
+        return project_id
+    lookup = stripped.lower()
+    if lookup.startswith(_DEFAULT_GITEA_OWNER_PREFIX):
+        lookup = lookup[len(_DEFAULT_GITEA_OWNER_PREFIX) :]
+    if lookup in _CANONICAL_VIRTUAL_PROJECTS:
+        return lookup
+    canonical = LEGACY_PROJECT_ALIASES.get(lookup)
+    if canonical is not None:
+        return canonical
+    return project_id
+
 
 def _granted_levels(requested: str, granted: frozenset[str]) -> tuple[str, ...]:
     ceiling = _LADDER.index(requested) if requested in _LADDER else 0
@@ -165,6 +268,22 @@ def _token_count(text: str) -> int:
     """Budget heuristic: ~4 chars/token. Replaced by real tokenizer counts when
     the LLMPort adapter lands; the MemoryHit contract does not change."""
     return max(1, len(text) // 4)
+
+
+def _clamp_token_budget(token_budget: int | None) -> int | None:
+    """Clamp non-None caller token budgets into [1, MAX_TOKEN_BUDGET]."""
+    if token_budget is None:
+        return None
+    return max(1, min(int(token_budget), MAX_TOKEN_BUDGET))
+
+
+def _hit_token_count(summary: str, provenance: Mapping[str, Any] | None = None) -> int:
+    """Estimate total tokens for a hit, including provenance and graph_context payload."""
+    total = _token_count(summary)
+    if provenance:
+        prov_json = json.dumps(thaw_mapping(provenance), sort_keys=True, default=str)
+        total += _token_count(prov_json)
+    return total
 
 
 _PASSPORT_CANONICAL_KEYS = (
@@ -590,6 +709,7 @@ class AccessSurface:
         eff_domain_id = await self._enforce_domain_boundary(ctx, "memory_search", domain_id)
         levels = _granted_levels(scope, ctx.scopes)
         max_hits = max(1, min(k, MAX_K))
+        eff_token_budget = _clamp_token_budget(token_budget)
         epoch = await get_or_init_epoch(self._cache, target.tenant_id)
         l2_ck = (
             l2_search_key(
@@ -603,7 +723,7 @@ class AccessSurface:
                 specialization=specialization,
                 memory_types=norm_types,
                 k=max_hits,
-                token_budget=token_budget,
+                token_budget=eff_token_budget,
                 expand_graph=expand_graph,
                 query=query,
             )
@@ -619,7 +739,7 @@ class AccessSurface:
             metric = "engramory.cache.hits" if kept is not None else "engramory.cache.misses"
             get_telemetry().record_counter(metric, 1.0, {"tier": "l2"})
         query_vec: Sequence[float] | None = None
-        budget = token_budget
+        budget = eff_token_budget
         if kept is None:
             query_vec = await self._embed_query_cached(query)
             repo_query_kwargs: dict[str, Any] = {
@@ -648,14 +768,11 @@ class AccessSurface:
                 scored_memories = [(m, float(m.confidence)) for m in plain_memories]
             kept = []
             for memory, relevance in scored_memories:
-                tokens = _token_count(memory.summary)
-                if budget is not None:
-                    if tokens > budget:
-                        continue
-                    budget -= tokens
                 if memory.id is None:
                     raise RuntimeError("hydrated memory missing id")
                 prov = thaw_mapping(memory.provenance)
+                if budget is not None and _hit_token_count(memory.summary, prov) > budget:
+                    continue
                 if expand_graph:
                     related_ids: list[str] = []
                     for anchor_id in (memory.id, *_extract_provenance_anchor_ids(prov)):
@@ -674,6 +791,11 @@ class AccessSurface:
                                 related_ids.append(str(nid))
                     if related_ids:
                         prov["related_entities"] = related_ids
+                tokens = _hit_token_count(memory.summary, prov)
+                if budget is not None:
+                    if tokens > budget:
+                        continue
+                    budget -= tokens
                 rel_val = float(relevance)
                 kept.append(
                     (
@@ -758,11 +880,6 @@ class AccessSurface:
             for rec, l1_score in l1_matches:
                 ep_id = str(rec["episode_id"])
                 ep_text = str(rec["content"])
-                tokens = _token_count(ep_text)
-                if budget is not None:
-                    if tokens > budget:
-                        continue
-                    budget -= tokens
                 l1_prov: dict[str, Any] = {
                     "source": "l1_working_memory",
                     "episode_id": ep_id,
@@ -775,6 +892,11 @@ class AccessSurface:
                     l1_prov["specializations"] = list(rec["specializations"])
                 if rec.get("session_id"):
                     l1_prov["session_id"] = rec["session_id"]
+                tokens = _hit_token_count(ep_text, l1_prov)
+                if budget is not None:
+                    if tokens > budget:
+                        continue
+                    budget -= tokens
                 hits.append(
                     MemoryHit(
                         memory_id=f"ep:{ep_id}",
@@ -802,11 +924,6 @@ class AccessSurface:
                     limit=max(1, max_hits - len(hits)),
                 )
                 for sec in kb_sections:
-                    tokens = _token_count(sec.text)
-                    if budget is not None:
-                        if tokens > budget:
-                            continue
-                        budget -= tokens
                     kb_prov: dict[str, Any] = {
                         "source": "knowledge_base",
                         "doc_id": sec.doc_id,
@@ -815,6 +932,11 @@ class AccessSurface:
                         "blob_uri": sec.blob_uri,
                         "media_metadata": thaw_mapping(sec.media_metadata),
                     }
+                    tokens = _hit_token_count(sec.text, kb_prov)
+                    if budget is not None:
+                        if tokens > budget:
+                            continue
+                        budget -= tokens
                     hits.append(
                         MemoryHit(
                             memory_id=f"kb:{sec.id}",
@@ -2042,9 +2164,15 @@ class AccessSurface:
             specialization=specialization,
             min_confidence=min_confidence,
         )
+        norm_ctx_project = normalize_project_alias(ctx.project_id)
         base_terms = [
             ctx.tenant_id,
             ctx.project_id,
+            *(
+                [norm_ctx_project]
+                if norm_ctx_project and norm_ctx_project != ctx.project_id
+                else []
+            ),
             ctx.agent_id,
             *([eff_domain] if eff_domain and eff_domain not in {"default"} else []),
             *redact_terms,
@@ -2056,9 +2184,15 @@ class AccessSurface:
                 continue
             if eff_domain is not None and mem.domain_id != eff_domain:
                 continue
+            norm_mem_project = normalize_project_alias(mem.project_id)
             mem_terms = [
                 *base_terms,
                 *([mem.project_id] if mem.project_id else []),
+                *(
+                    [norm_mem_project]
+                    if norm_mem_project and norm_mem_project != mem.project_id
+                    else []
+                ),
                 *([mem.agent_id] if mem.agent_id else []),
                 *([mem.domain_id] if mem.domain_id else []),
             ]
@@ -3897,6 +4031,7 @@ class AccessSurface:
             alert_id=alert_id,
             max_tier=max_tier,
         )
+        eff_token_budget = max(1, min(int(token_budget), MAX_TOKEN_BUDGET))
         l2_memories: list[dict[str, Any]] = []
         if include_memories and (alert_id or doc_id):
             query_str = alert_id or doc_id or "runbook"
@@ -3906,7 +4041,7 @@ class AccessSurface:
                     query_str,
                     scope=scope,
                     k=4,
-                    token_budget=max(250, token_budget // 4),
+                    token_budget=max(250, eff_token_budget // 4),
                 )
                 l2_memories = [
                     {
@@ -3925,6 +4060,6 @@ class AccessSurface:
         return format_runbook_slice(
             l0_steps,
             memories=l2_memories,
-            token_budget=token_budget,
+            token_budget=eff_token_budget,
             output_format=format,
         )

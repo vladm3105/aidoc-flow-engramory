@@ -7,9 +7,17 @@ tools. Every call is authorized (default deny), scoped, and audited.
 from __future__ import annotations
 
 from engramory.access.authz import ActorContext, AuthzDecision, TargetScope, authorize
-from engramory.access.surface import AccessSurface, AuthzError, GovernedWriteRejected, MemoryHit
+from engramory.access.surface import (
+    LEGACY_PROJECT_ALIASES,
+    AccessSurface,
+    AuthzError,
+    GovernedWriteRejected,
+    MemoryHit,
+    normalize_project_alias,
+)
 
 __all__ = [
+    "LEGACY_PROJECT_ALIASES",
     "AccessSurface",
     "ActorContext",
     "AuthzDecision",
@@ -18,4 +26,5 @@ __all__ = [
     "MemoryHit",
     "TargetScope",
     "authorize",
+    "normalize_project_alias",
 ]

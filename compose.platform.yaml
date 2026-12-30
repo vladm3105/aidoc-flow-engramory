@@ -31,8 +31,13 @@ services:
     ports:
       - "127.0.0.1:${MCP_PORT:-8005}:8000"
     environment:
-      - ENGRAMORY_DATABASE_URL=${ENGRAMORY_DATABASE_URL:?OpenBao secret required}
+      # Non-superuser least-privilege role contract (db/init/001_non_superuser_roles.sql):
+      # bind `mcp` to `engramory_app` (NOSUPERUSER, NOBYPASSRLS) via ENGRAMORY_APP_DATABASE_URL
+      # (falls back to fail-closed ENGRAMORY_DATABASE_URL until Stage rotates role DSNs).
+      - ENGRAMORY_DATABASE_URL=${ENGRAMORY_APP_DATABASE_URL:-${ENGRAMORY_DATABASE_URL:?OpenBao secret required}}
       - ENGRAMORY_BLOB_DSN=${ENGRAMORY_BLOB_DSN:?OpenBao secret required}
+      # Fail-open Valkey L1/L2/L3 cache (leave empty to disable ValkeyCacheAdapter).
+      - ENGRAMORY_CACHE_URL=${ENGRAMORY_CACHE_URL:-}
       - ENGRAMORY_GRAPH_URL=${ENGRAMORY_GRAPH_URL:-bolt://stage-neo4j:7687}
       - ENGRAMORY_GRAPH_USER=${ENGRAMORY_GRAPH_USER:-neo4j}
       - ENGRAMORY_GRAPH_PASSWORD=${ENGRAMORY_GRAPH_PASSWORD:?OpenBao secret required}
@@ -83,8 +88,13 @@ services:
     cpus: "2.0"
     pids_limit: 256
     environment:
-      - ENGRAMORY_DATABASE_URL=${ENGRAMORY_DATABASE_URL:?OpenBao secret required}
+      # Non-superuser least-privilege role contract (db/init/001_non_superuser_roles.sql):
+      # bind `worker` to `engramory_worker` (NOSUPERUSER, NOBYPASSRLS) via
+      # ENGRAMORY_WORKER_DATABASE_URL (falls back to fail-closed ENGRAMORY_DATABASE_URL).
+      - ENGRAMORY_DATABASE_URL=${ENGRAMORY_WORKER_DATABASE_URL:-${ENGRAMORY_DATABASE_URL:?OpenBao secret required}}
       - ENGRAMORY_BLOB_DSN=${ENGRAMORY_BLOB_DSN:?OpenBao secret required}
+      # Fail-open Valkey L1/L2/L3 cache (leave empty to disable ValkeyCacheAdapter).
+      - ENGRAMORY_CACHE_URL=${ENGRAMORY_CACHE_URL:-}
       - ENGRAMORY_GRAPH_URL=${ENGRAMORY_GRAPH_URL:-bolt://stage-neo4j:7687}
       - ENGRAMORY_GRAPH_USER=${ENGRAMORY_GRAPH_USER:-neo4j}
       - ENGRAMORY_GRAPH_PASSWORD=${ENGRAMORY_GRAPH_PASSWORD:?OpenBao secret required}
