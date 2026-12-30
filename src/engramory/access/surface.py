@@ -36,6 +36,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from engramory.access.authz import (
@@ -138,6 +139,107 @@ _PAPERCLIP_VERDICT_KEYS = frozenset(
 # Ladder order (ADR-07): a request at level L may see L and every narrower
 # level the caller holds — never a level the caller was not granted.
 _LADDER = ("agent", "project", "domain", "space")
+
+_CANONICAL_VIRTUAL_PROJECTS: frozenset[str] = frozenset(
+    {"platform-core", "aiops", "b-local", "security"}
+)
+_DEFAULT_GITEA_OWNER_PREFIX = "vladm3105/"
+
+# Pure-Python static map mirroring aiops-harness/registry/projects.yaml (v3.0.0)
+# plus explicit short/legacy-namespace aliases (paperclip, beelocal).
+# Zero runtime dependency on aiops-harness.
+LEGACY_PROJECT_ALIASES: Mapping[str, str] = MappingProxyType(
+    {
+        # platform-core
+        "agents-skills-config": "platform-core",
+        "aidoc-context-tools": "platform-core",
+        "aidoc-flow-engramory": "platform-core",
+        "aidoc-framework": "platform-core",
+        "aidoc-hybrid-ci": "platform-core",
+        "aidoc-observability-monitoring": "platform-core",
+        "litellm-laya": "platform-core",
+        "paperclip": "platform-core",
+        "platform-activepieces": "platform-core",
+        "platform-backup-dr": "platform-core",
+        "platform-chatwoot": "platform-core",
+        "platform-dagger": "platform-core",
+        "platform-data": "platform-core",
+        "platform-data-contracts": "platform-core",
+        "platform-databases": "platform-core",
+        "platform-docs": "platform-core",
+        "platform-edge-gateway": "platform-core",
+        "platform-engramory": "platform-core",
+        "platform-holmesgpt": "platform-core",
+        "platform-identity": "platform-core",
+        "platform-inspect-ai": "platform-core",
+        "platform-kaneo": "platform-core",
+        "platform-kestra": "platform-core",
+        "platform-litellm-laya": "platform-core",
+        "platform-nats": "platform-core",
+        "platform-observability-monitoring": "platform-core",
+        "platform-openbao": "platform-core",
+        "platform-paperclip": "platform-core",
+        "platform-stage-ops": "platform-core",
+        "platform-superset": "platform-core",
+        "platform-technology-stack": "platform-core",
+        "platform-temporal": "platform-core",
+        "platform-updatecli": "platform-core",
+        "unified-test-suite": "platform-core",
+        # aiops
+        "aidoc-flow-interlog": "aiops",
+        "aidoc-flow-iplan-standard": "aiops",
+        "aidoc-flow-iplanic": "aiops",
+        "aidoc-flow-langgraph": "aiops",
+        "aidoc-flow-logging": "aiops",
+        "aidoc-flow-support-desk": "aiops",
+        "aidoc-iplan-runner": "aiops",
+        "aiops-agent-dev": "aiops",
+        "aiops-agent-pm": "aiops",
+        "aiops-agent-support": "aiops",
+        "aiops-assistant": "aiops",
+        "aiops-developer": "aiops",
+        "aiops-edge-runner": "aiops",
+        "aiops-flow": "aiops",
+        "aiops-harness": "aiops",
+        "aiops-pm": "aiops",
+        "aiops-saas-stewards": "aiops",
+        "aiops-synchora": "aiops",
+        "aiops-voice-gateway": "aiops",
+        # b-local
+        "b-local-agent": "b-local",
+        "b-local-core": "b-local",
+        "b-local-docs": "b-local",
+        "b-local-privy": "b-local",
+        "b-local-telegram-ui": "b-local",
+        "b_local-website": "b-local",
+        "beelocal": "b-local",
+        # security
+        "platform-security": "security",
+    }
+)
+
+
+def normalize_project_alias(project_id: str | None) -> str | None:
+    """Soft-normalize known repo/service aliases to canonical Virtual Project slugs.
+
+    Unknown, non-repo, customer, demo, and PLAN-024 virtual-employee identifiers
+    are returned verbatim without raising. ``None`` and empty/whitespace strings
+    are returned unchanged.
+    """
+    if project_id is None:
+        return None
+    stripped = project_id.strip()
+    if not stripped:
+        return project_id
+    lookup = stripped.lower()
+    if lookup.startswith(_DEFAULT_GITEA_OWNER_PREFIX):
+        lookup = lookup[len(_DEFAULT_GITEA_OWNER_PREFIX) :]
+    if lookup in _CANONICAL_VIRTUAL_PROJECTS:
+        return lookup
+    canonical = LEGACY_PROJECT_ALIASES.get(lookup)
+    if canonical is not None:
+        return canonical
+    return project_id
 
 
 def _granted_levels(requested: str, granted: frozenset[str]) -> tuple[str, ...]:
@@ -2062,9 +2164,15 @@ class AccessSurface:
             specialization=specialization,
             min_confidence=min_confidence,
         )
+        norm_ctx_project = normalize_project_alias(ctx.project_id)
         base_terms = [
             ctx.tenant_id,
             ctx.project_id,
+            *(
+                [norm_ctx_project]
+                if norm_ctx_project and norm_ctx_project != ctx.project_id
+                else []
+            ),
             ctx.agent_id,
             *([eff_domain] if eff_domain and eff_domain not in {"default"} else []),
             *redact_terms,
@@ -2076,9 +2184,15 @@ class AccessSurface:
                 continue
             if eff_domain is not None and mem.domain_id != eff_domain:
                 continue
+            norm_mem_project = normalize_project_alias(mem.project_id)
             mem_terms = [
                 *base_terms,
                 *([mem.project_id] if mem.project_id else []),
+                *(
+                    [norm_mem_project]
+                    if norm_mem_project and norm_mem_project != mem.project_id
+                    else []
+                ),
                 *([mem.agent_id] if mem.agent_id else []),
                 *([mem.domain_id] if mem.domain_id else []),
             ]
